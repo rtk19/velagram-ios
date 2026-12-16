@@ -9,16 +9,44 @@ final class LibraryStore: ObservableObject {
 
     var completedSeriesRequests: [PlaybackRequest] {
         completedSeriesCheckpoints.values
+            .filter { ($0.episode?.seasonNumber ?? 0) > 0 && !dismissedSeriesKeys.contains(seriesKey(for: $0.media)) }
             .sorted { $0.updatedAt > $1.updatedAt }
             .map { PlaybackRequest(media: $0.media, episode: $0.episode) }
+    }
+
+    /// Repair legacy selections lost when specials were included in the main episode order.
+    func recoverLegacySeriesSelections(additionalMedia: [MediaItem] = []) {
+        let knownMedia = additionalMedia + progress.map(\.media) + watchlist
+        for media in knownMedia where media.kind == .series {
+            let key = seriesKey(for: media)
+            guard latestProgress(for: media) == nil,
+                  !dismissedSeriesKeys.contains(key),
+                  (completedSeriesCheckpoints[key]?.episode?.seasonNumber ?? 0) == 0 else { continue }
+            let history = watchedEpisodes.filter { $0.providerID == media.providerID && $0.showID == media.id }
+            guard history.contains(where: { $0.seasonNumber == 0 }),
+                  let last = history.filter({ $0.seasonNumber > 0 }).max(by: {
+                      ($0.seasonNumber, $0.episodeNumber) < ($1.seasonNumber, $1.episodeNumber)
+                  }) else { continue }
+            let episode = MediaEpisode(
+                id: "\(media.id)/recovered-s\(last.seasonNumber)e\(last.episodeNumber)",
+                providerID: media.providerID, showID: media.id,
+                seasonNumber: last.seasonNumber, number: last.episodeNumber,
+                title: nil, overview: nil, posterURL: nil
+            )
+            rememberCompletedSeries(PlaybackRequest(media: media, episode: episode))
+        }
     }
 
     var continueWatching: [WatchProgress] {
         progress.filter { value in
             guard value.media.kind == .series else { return true }
+            guard value.episode?.seasonNumber != 0 else { return false }
             return currentSeriesProgressKeys[seriesKey(for: value.media)] == progressKey(for: value)
         }
     }
+
+    private let progressWriter = PlaybackProgressWriter()
+    func flushPlaybackProgress() async { await progressWriter.flush() }
 
     private let fileManager: FileManager
     private let directory: URL
@@ -30,6 +58,7 @@ final class LibraryStore: ObservableObject {
     private var subtitleVisibilityPreferences: [String: Bool] = [:]
     private var subtitleSelectionPreferences: [String: SubtitleSelectionPreference] = [:]
     private var playerZoomedToFillByTitle: [String: Bool] = [:]
+    private var dismissedSeriesKeys: Set<String> = []
     private var completedSeriesCheckpoints: [String: WatchProgress] = [:]
     private var subtitleSyncVersionsByContent: [String: [SubtitleSyncVersion]] = [:]
 
@@ -67,15 +96,19 @@ final class LibraryStore: ObservableObject {
         if changed { saveProgress() }
     }
 
-    func exportUserData() throws -> Data {
-        try backupService.exportData()
+    func exportUserData() async throws -> Data {
+        await flushPlaybackProgress()
+        await VelagramStore.shared.flushPlaybackProgress()
+        return try backupService.exportData()
     }
 
     func backupSummary(for data: Data) throws -> UserDataBackupSummary {
         try backupService.summary(for: data)
     }
 
-    func importUserData(_ data: Data) throws {
+    func importUserData(_ data: Data) async throws {
+        await flushPlaybackProgress()
+        await VelagramStore.shared.flushPlaybackProgress()
         try backupService.restore(from: data)
         load()
         VelagramStore.shared.restorePreferences()
@@ -124,7 +157,7 @@ final class LibraryStore: ObservableObject {
         let key = sourceHistoryKey(request)
         guard playedSources[key]?.first != id else { return }
         playedSources[key] = [id] + (playedSources[key] ?? []).filter { $0 != id }
-        save(playedSources, to: "played-sources.json")
+        progressWriter.write(playedSources, to: directory.appending(path: "played-sources.json"))
     }
 
     func sourcePreference(for request: PlaybackRequest) -> PlaybackSourcePreference? {
@@ -248,6 +281,12 @@ final class LibraryStore: ObservableObject {
 
     func removeProgress(_ value: WatchProgress) {
         let key = progressKey(for: value)
+        if value.media.kind == .series {
+            let series = seriesKey(for: value.media)
+            dismissedSeriesKeys.insert(series)
+            completedSeriesCheckpoints.removeValue(forKey: series)
+            save(dismissedSeriesKeys, to: "dismissed-series.json")
+        }
         progress.removeAll { progressKey(for: $0) == key }
         if value.media.kind == .series,
            currentSeriesProgressKeys[seriesKey(for: value.media)] == key {
@@ -292,6 +331,7 @@ final class LibraryStore: ObservableObject {
             removeProgress(for: request)
             saveProgress()
         }
+        guard request.episode?.seasonNumber != 0 else { return }
         if let nextRequest {
             promoteToContinueWatching(nextRequest)
         } else if request.episode != nil {
@@ -307,6 +347,12 @@ final class LibraryStore: ObservableObject {
         let episodeRequests = requests.filter { $0.episode != nil }
         guard !episodeRequests.isEmpty else { return }
 
+        // Retain a retry point before removing the current selection, even if next-episode lookup fails.
+        for request in episodeRequests where request.episode?.seasonNumber != 0 {
+            if let current = latestProgress(for: request.media), progressMatches(current, request: request) {
+                rememberCompletedSeries(request)
+            }
+        }
         episodeRequests.forEach { watchedEpisodes.insert(WatchedEpisode(request: $0)) }
         let removedProgressKeys = Set(progress.compactMap { value in
             episodeRequests.contains { progressMatches(value, request: $0) }
@@ -334,18 +380,29 @@ final class LibraryStore: ObservableObject {
                 (selectedEpisode.seasonNumber, selectedEpisode.number)
         } ?? true
 
-        markWatched(requests: requests)
+        markWatched(requests: requests.filter {
+            guard let episode = $0.episode else { return false }
+            return (episode.seasonNumber == 0) == (selectedEpisode.seasonNumber == 0) &&
+                (episode.seasonNumber, episode.number) < (selectedEpisode.seasonNumber, selectedEpisode.number)
+        })
         if shouldPromoteSelectedEpisode {
             promoteToContinueWatching(selectedRequest)
         }
     }
 
     func markUnwatched(request: PlaybackRequest) {
-        watchedEpisodes.remove(WatchedEpisode(request: request))
+        markUnwatched(requests: [request])
+    }
+
+    func markUnwatched(requests: [PlaybackRequest]) {
+        for request in requests {
+            watchedEpisodes.remove(WatchedEpisode(request: request))
+        }
         saveWatchedEpisodes()
     }
 
     func promoteToContinueWatching(_ request: PlaybackRequest) {
+        guard request.episode?.seasonNumber != 0 else { return }
         let existing = progress(for: request)
         removeProgress(for: request)
         let value = WatchProgress(
@@ -433,6 +490,7 @@ final class LibraryStore: ObservableObject {
                 save(watchlist, to: "watchlist.json")
             }
         }
+        dismissedSeriesKeys = read(Set<String>.self, from: "dismissed-series.json") ?? []
         watchedEpisodes = Set(read([WatchedEpisode].self, from: "watched-episodes.json") ?? [])
         let storedProgress = (read([WatchProgress].self, from: "progress.json") ?? [])
             .sorted { $0.updatedAt > $1.updatedAt }
@@ -445,10 +503,20 @@ final class LibraryStore: ObservableObject {
         let storedCurrentSeriesProgressKeys = read([String: String].self, from: "continue-watching.json")
         if let storedCurrentSeriesProgressKeys {
             let selectedProgressKeys = Set(storedCurrentSeriesProgressKeys.values)
-            for value in progress where selectedProgressKeys.contains(progressKey(for: value)) {
+            for value in progress where value.episode?.seasonNumber != 0 && selectedProgressKeys.contains(progressKey(for: value)) {
                 let key = seriesKey(for: value.media)
                 if currentSeriesProgressKeys[key] == nil {
                     currentSeriesProgressKeys[key] = progressKey(for: value)
+                }
+            }
+            // A legacy special may have replaced an otherwise valid regular resume selection.
+            for special in storedProgress where special.episode?.seasonNumber == 0 && selectedProgressKeys.contains(progressKey(for: special)) {
+                let key = seriesKey(for: special.media)
+                if currentSeriesProgressKeys[key] == nil,
+                   let regular = progress.first(where: {
+                       sameTitle($0.media, as: special.media) && ($0.episode?.seasonNumber ?? 0) > 0
+                   }) {
+                    currentSeriesProgressKeys[key] = progressKey(for: regular)
                 }
             }
         } else {
@@ -472,6 +540,7 @@ final class LibraryStore: ObservableObject {
             [String: WatchProgress].self,
             from: "completed-series.json"
         ) ?? [:]
+        recoverLegacySeriesSelections(additionalMedia: storedProgress.map(\.media))
         subtitleSyncVersionsByContent = read(
             [String: [SubtitleSyncVersion]].self,
             from: "subtitle-sync-versions.json"
@@ -509,13 +578,16 @@ final class LibraryStore: ObservableObject {
     }
 
     private func setAsCurrentIfSeries(_ value: WatchProgress) {
-        guard value.media.kind == .series else { return }
-        currentSeriesProgressKeys[seriesKey(for: value.media)] = progressKey(for: value)
+        guard value.media.kind == .series, value.episode?.seasonNumber != 0 else { return }
+        let key = seriesKey(for: value.media)
+        dismissedSeriesKeys.remove(key)
+        save(dismissedSeriesKeys, to: "dismissed-series.json")
+        currentSeriesProgressKeys[key] = progressKey(for: value)
     }
 
     private func migratedCurrentSeriesProgressKeys() -> [String: String] {
         var result: [String: String] = [:]
-        for value in progress where value.media.kind == .series {
+        for value in progress where value.media.kind == .series && value.episode?.seasonNumber != 0 {
             let key = seriesKey(for: value.media)
             if result[key] == nil { result[key] = progressKey(for: value) }
         }
@@ -523,7 +595,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func rememberCompletedSeries(_ request: PlaybackRequest) {
-        guard request.media.kind == .series, request.episode != nil else { return }
+        guard request.media.kind == .series, let episode = request.episode, episode.seasonNumber > 0 else { return }
         completedSeriesCheckpoints[seriesKey(for: request.media)] = WatchProgress(
             contentID: request.contentID,
             providerID: request.media.providerID,
@@ -537,9 +609,9 @@ final class LibraryStore: ObservableObject {
     }
 
     private func saveProgress() {
-        save(progress, to: "progress.json")
-        save(currentSeriesProgressKeys, to: "continue-watching.json")
-        save(completedSeriesCheckpoints, to: "completed-series.json")
+        progressWriter.write(progress, to: directory.appending(path: "progress.json"))
+        progressWriter.write(currentSeriesProgressKeys, to: directory.appending(path: "continue-watching.json"))
+        progressWriter.write(completedSeriesCheckpoints, to: directory.appending(path: "completed-series.json"))
     }
 
     private func saveWatchedEpisodes() {
@@ -549,7 +621,7 @@ final class LibraryStore: ObservableObject {
             if $0.seasonNumber != $1.seasonNumber { return $0.seasonNumber < $1.seasonNumber }
             return $0.episodeNumber < $1.episodeNumber
         }
-        save(sorted, to: "watched-episodes.json")
+        progressWriter.write(sorted, to: directory.appending(path: "watched-episodes.json"))
     }
 
     private func savePlaybackRates() {
@@ -614,4 +686,44 @@ final class LibraryStore: ObservableObject {
                 ?? "Unknown"
         )
     }
+}
+
+/// Orders immutable progress snapshots without encoding or touching disk on the UI actor.
+/// The tail is shared by all mutations of a store, so an older close checkpoint cannot
+/// overwrite a newer episode/profile checkpoint. Call flush at lifecycle boundaries/tests.
+@MainActor final class PlaybackProgressWriter {
+    private var tail: Task<Void, Never>?
+    private func enqueue(_ operation: @escaping @Sendable () -> Void) {
+        let previous = tail
+        tail = Task.detached(priority: .utility) {
+            await previous?.value
+            operation()
+        }
+    }
+    func write<T: Encodable & Sendable>(_ snapshot: T, to url: URL) {
+        enqueue {
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(snapshot)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch { NSLog("Playback progress write failed: %@", error.localizedDescription) }
+        }
+    }
+    func write<T: Encodable & Sendable>(_ snapshot: T, defaults: UserDefaults, key: String) {
+        let destination = PlaybackDefaultsDestination(defaults)
+        enqueue {
+            do { destination.defaults.set(try JSONEncoder().encode(snapshot), forKey: key) }
+            catch { NSLog("Playback progress encoding failed: %@", error.localizedDescription) }
+        }
+    }
+    func flush() async { await tail?.value }
+}
+
+/// UserDefaults supports concurrent access; the wrapper transfers only its reference.
+private final class PlaybackDefaultsDestination: @unchecked Sendable {
+    let defaults: UserDefaults
+    init(_ defaults: UserDefaults) { self.defaults = defaults }
 }

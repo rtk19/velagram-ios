@@ -323,15 +323,17 @@ struct GuideProgram: Identifiable, Codable, Hashable, Sendable {
 final class XMLTVParser: NSObject, XMLParserDelegate {
     private var programs: [GuideProgram] = []
     private var excludedChannelIDs: Set<String> = []
+    private var includedChannelIDs: Set<String>?
     private var attributes: [String: String] = [:]
     private var title = ""
     private var summary = ""
     private var element = ""
     private var inProgram = false
 
-    static func parse(_ data: Data, excludingChannelIDs: Set<String> = []) throws -> [GuideProgram] {
+    static func parse(_ data: Data, excludingChannelIDs: Set<String> = [], includingChannelIDs: Set<String>? = nil) throws -> [GuideProgram] {
         let delegate = XMLTVParser()
         delegate.excludedChannelIDs = excludingChannelIDs
+        delegate.includedChannelIDs = includingChannelIDs
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
         parser.delegate = delegate
@@ -340,7 +342,11 @@ final class XMLTVParser: NSObject, XMLParserDelegate {
     }
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes attrs: [String: String]) {
         element = name
-        if name == "programme" { attributes = attrs; title = ""; summary = ""; inProgram = true }
+        if name == "programme" {
+            attributes = attrs; title = ""; summary = ""
+            let channel = attrs["channel"] ?? ""
+            inProgram = !excludedChannelIDs.contains(channel) && (includedChannelIDs?.contains(channel) ?? true)
+        }
     }
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard inProgram else { return }
@@ -349,7 +355,7 @@ final class XMLTVParser: NSObject, XMLParserDelegate {
     }
     func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
         if name == "programme" {
-            if let channel = attributes["channel"], !excludedChannelIDs.contains(channel), let start = Self.date(attributes["start"]), let end = Self.date(attributes["stop"]), end > start {
+            if inProgram, let channel = attributes["channel"], !excludedChannelIDs.contains(channel), let start = Self.date(attributes["start"]), let end = Self.date(attributes["stop"]), end > start {
                 programs.append(GuideProgram(channelID: channel, title: title, summary: summary, start: start, end: end))
             }
             inProgram = false

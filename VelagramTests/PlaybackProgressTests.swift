@@ -106,7 +106,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("Each episode keeps its own resume position while the latest play drives Continue Watching")
-    func perEpisodeProgressAndLatestPlay() throws {
+    func perEpisodeProgressAndLatestPlay() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -133,6 +133,7 @@ struct PlaybackProgressTests {
         library.markFinished(request: seasonOneEpisodeOne, nextRequest: seasonThreeEpisodeFour)
         #expect(library.resumePosition(for: seasonThreeEpisodeFour) == 792)
 
+        await library.flushPlaybackProgress()
         let reloadedLibrary = LibraryStore(directory: directory)
         #expect(reloadedLibrary.progress.count == 1)
         #expect(reloadedLibrary.latestProgress(for: seasonThreeEpisodeFour.media)?.episode?.number == 4)
@@ -142,7 +143,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("The latest episode follows a title opened through a different catalog representation")
-    func latestEpisodeAcrossCatalogRepresentations() throws {
+    func latestEpisodeAcrossCatalogRepresentations() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -169,6 +170,7 @@ struct PlaybackProgressTests {
         #expect(progress.episode?.number == 12)
         #expect(library.resumePosition(for: watchlistRequest) == 321)
 
+        await library.flushPlaybackProgress()
         let reloadedLibrary = LibraryStore(directory: directory)
         #expect(reloadedLibrary.latestProgress(for: watchlistRequest.media)?.episode?.number == 12)
         #expect(reloadedLibrary.resumePosition(for: watchlistRequest) == 321)
@@ -208,7 +210,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("Watched state persists and replaying resets the episode")
-    func watchedStatePersistsAndReplayResets() {
+    func watchedStatePersistsAndReplayResets() async {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -221,6 +223,7 @@ struct PlaybackProgressTests {
         #expect(library.isWatched(episode))
         #expect(library.progress(for: episode) == nil)
         #expect(library.continueWatching.isEmpty)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).isWatched(episode))
 
         library.markPlaybackStarted(request: episode)
@@ -256,7 +259,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("Marking previous episodes watched spans seasons and leaves the selected episode untouched")
-    func markingPreviousEpisodesWatchedSpansSeasons() {
+    func markingPreviousEpisodesWatchedSpansSeasons() async {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -283,6 +286,7 @@ struct PlaybackProgressTests {
         #expect(library.progress(for: seasonOneEpisodeTwo) == nil)
         #expect(library.progress(for: selectedEpisode)?.position == 120)
 
+        await library.flushPlaybackProgress()
         let reloadedLibrary = LibraryStore(directory: directory)
         #expect(reloadedLibrary.isWatched(seasonOneEpisodeOne))
         #expect(reloadedLibrary.isWatched(seasonTwoEpisodeOne))
@@ -291,7 +295,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("Marking previous episodes watched queues the selected episode without playback history")
-    func markingPreviousEpisodesWatchedQueuesSelectedEpisode() throws {
+    func markingPreviousEpisodesWatchedQueuesSelectedEpisode() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -311,6 +315,7 @@ struct PlaybackProgressTests {
         #expect(queued.episode?.number == 5)
         #expect(queued.isNextUp)
 
+        await library.flushPlaybackProgress()
         let reloadedLibrary = LibraryStore(directory: directory)
         #expect(reloadedLibrary.latestProgress(for: seasonFourEpisodeFive.media)?.episode?.number == 5)
     }
@@ -337,7 +342,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("A finished final episode is remembered until a newly released episode is promoted")
-    func completedSeriesCheckpointPersistsUntilNewEpisode() throws {
+    func completedSeriesCheckpointPersistsUntilNewEpisode() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -348,6 +353,7 @@ struct PlaybackProgressTests {
         library.markFinished(request: final, nextRequest: nil)
 
         #expect(library.continueWatching.isEmpty)
+        await library.flushPlaybackProgress()
         let reloadedLibrary = LibraryStore(directory: directory)
         let checkpoint = try #require(reloadedLibrary.completedSeriesRequests.first)
         #expect(checkpoint.episode?.seasonNumber == 2)
@@ -358,12 +364,13 @@ struct PlaybackProgressTests {
         #expect(reloadedLibrary.completedSeriesRequests.isEmpty)
         #expect(reloadedLibrary.continueWatching.first?.episode?.seasonNumber == 3)
         #expect(reloadedLibrary.continueWatching.first?.episode?.number == 1)
+        await reloadedLibrary.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).completedSeriesRequests.isEmpty)
     }
 
     @MainActor
     @Test("A discovered episode is not promoted again after relaunch")
-    func discoveredEpisodeIsOnlyPromotedOnce() throws {
+    func discoveredEpisodeIsOnlyPromotedOnce() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -402,6 +409,7 @@ struct PlaybackProgressTests {
         #expect(library.completedSeriesRequests.isEmpty)
         #expect(library.continueWatching.first?.media.id == playedMovie.id)
 
+        await library.flushPlaybackProgress()
         let reloadedLibrary = LibraryStore(directory: directory)
         #expect(reloadedLibrary.completedSeriesRequests.isEmpty)
         #expect(reloadedLibrary.continueWatching.first?.media.id == playedMovie.id)
@@ -410,7 +418,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("An unreleased queued episode is removed while the completed-series checkpoint is restored")
-    func unreleasedQueuedEpisodeIsDeferred() throws {
+    func unreleasedQueuedEpisodeIsDeferred() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -424,12 +432,13 @@ struct PlaybackProgressTests {
 
         #expect(library.continueWatching.isEmpty)
         #expect(library.completedSeriesRequests.first?.episode?.number == 2)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).completedSeriesRequests.first?.episode?.number == 2)
     }
 
     @MainActor
     @Test("Importing an older backup removes source preferences absent from that backup")
-    func sourcePreferenceLegacyBackup() throws {
+    func sourcePreferenceLegacyBackup() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "Velagram")
         let suite = "Velagram.SourceBackup.\(UUID())"
@@ -438,17 +447,19 @@ struct PlaybackProgressTests {
         let library = LibraryStore(directory: directory)
         let service = UserDataBackupService(applicationSupportDirectory: directory, userDefaults: defaults,
             preferencesDomain: suite, appVersion: "2.3.0")
+        await library.flushPlaybackProgress()
         let backup = try service.exportData()
         let request = request(episodeNumber: 1)
         library.updateSourcePreference(.init(providerID: "anikoto", serverName: "HD", audioLanguage: "en"), for: request)
         try service.restore(from: backup)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).sourcePreference(for: request) == nil)
         #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "playback-source-preferences.json").path))
     }
 
     @MainActor
     @Test("Source preference persists across episodes and resets on removal")
-    func playbackSourceMemory() throws {
+    func playbackSourceMemory() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = LibraryStore(directory: directory)
@@ -457,18 +468,20 @@ struct PlaybackProgressTests {
         #expect(library.sourcePreference(for: first) == nil)
         library.updateSourcePreference(preference, for: first)
         #expect(library.sourcePreference(for: second) == preference)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).sourcePreference(for: second) == preference)
         library.updateProgress(request: first, position: 120, duration: 1800)
         library.updateProgress(request: second, position: 240, duration: 1800)
         library.removeProgress(try #require(library.progress(for: second)))
         #expect(library.sourcePreference(for: first) == nil)
         #expect(library.resumePosition(for: first) == 120)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).sourcePreference(for: first) == nil)
     }
 
     @MainActor
     @Test("Playback speed persists per title and removal resets it to Settings")
-    func playbackSpeedMemory() throws {
+    func playbackSpeedMemory() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -481,6 +494,7 @@ struct PlaybackProgressTests {
         library.updatePlaybackRate(1.5, for: firstEpisode)
 
         #expect(library.playbackRate(for: anotherEpisode, defaultRate: 1.0) == 1.5)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).playbackRate(
             for: anotherEpisode,
             defaultRate: 1.0
@@ -492,6 +506,7 @@ struct PlaybackProgressTests {
 
         #expect(library.resumePosition(for: firstEpisode) == 0)
         #expect(library.playbackRate(for: firstEpisode, defaultRate: 0.75) == 0.75)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).playbackRate(
             for: firstEpisode,
             defaultRate: 0.75
@@ -500,7 +515,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("Subtitle visibility persists per title across episodes and resets on removal")
-    func subtitleVisibilityMemory() throws {
+    func subtitleVisibilityMemory() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -511,18 +526,20 @@ struct PlaybackProgressTests {
         #expect(library.subtitleVisibilityPreference(for: first) == nil)
         library.updateSubtitleVisibilityPreference(false, for: first)
         #expect(library.subtitleVisibilityPreference(for: second) == false)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).subtitleVisibilityPreference(for: second) == false)
 
         library.updateProgress(request: first, position: 120, duration: 1_800)
         library.removeProgress(try #require(library.progress(for: first)))
 
         #expect(library.subtitleVisibilityPreference(for: second) == nil)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).subtitleVisibilityPreference(for: second) == nil)
     }
 
     @MainActor
     @Test("Landscape player zoom persists per title and removal resets it")
-    func playerZoomMemory() throws {
+    func playerZoomMemory() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -537,6 +554,7 @@ struct PlaybackProgressTests {
 
         #expect(library.isPlayerZoomedToFill(for: anotherEpisode))
         #expect(!library.isPlayerZoomedToFill(for: movieRequest))
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).isPlayerZoomedToFill(for: anotherEpisode))
 
         library.updateProgress(request: firstEpisode, position: 120, duration: 1_800)
@@ -544,12 +562,13 @@ struct PlaybackProgressTests {
         library.removeProgress(savedProgress)
 
         #expect(!library.isPlayerZoomedToFill(for: firstEpisode))
+        await library.flushPlaybackProgress()
         #expect(!LibraryStore(directory: directory).isPlayerZoomedToFill(for: firstEpisode))
     }
 
     @MainActor
     @Test("Watchlist persists and migrates the previous favorites file")
-    func watchlistPersistenceAndMigration() throws {
+    func watchlistPersistenceAndMigration() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -579,6 +598,7 @@ struct PlaybackProgressTests {
             title: "New Series"
         )
         migratedLibrary.toggleWatchlist(newItem)
+        await migratedLibrary.flushPlaybackProgress()
         let reloadedLibrary = LibraryStore(directory: directory)
 
         #expect(reloadedLibrary.watchlist == [newItem, legacyItem])
@@ -706,7 +726,7 @@ struct PlaybackProgressTests {
 
     @MainActor
     @Test("Subtitle sync versions persist per episode without depending on expiring URLs")
-    func subtitleSyncVersionsPersistPerEpisode() throws {
+    func subtitleSyncVersionsPersistPerEpisode() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -745,18 +765,20 @@ struct PlaybackProgressTests {
         #expect(newer.offset == -31)
         #expect(library.subtitleSyncVersions(for: secondEpisode).isEmpty)
 
+        await library.flushPlaybackProgress()
         let reloaded = LibraryStore(directory: directory)
         let restored = reloaded.subtitleSyncVersions(for: firstEpisode)
         #expect(restored.map(\.id) == [newer.id, older.id])
         #expect(restored.allSatisfy { $0.subtitleKey == laterURLForSameSource.syncKey })
 
         reloaded.deleteSubtitleSyncVersion(newer.id, for: firstEpisode)
+        await library.flushPlaybackProgress()
         #expect(LibraryStore(directory: directory).subtitleSyncVersions(for: firstEpisode).map(\.id) == [older.id])
     }
 
     @Test("Manual episode metadata reconciles without losing resume position or current selection")
     @MainActor
-    func manualEpisodeReconciliation() throws {
+    func manualEpisodeReconciliation() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = LibraryStore(directory: directory)
@@ -767,12 +789,118 @@ struct PlaybackProgressTests {
         let official = MediaEpisode(id: manual.id, providerID: show.providerID, showID: show.id,
                                     seasonNumber: 0, number: 3, title: "Special", overview: "Details", posterURL: nil)
         library.reconcileEpisodes([official], in: show)
-        #expect(library.continueWatching.count == 1)
-        #expect(library.latestProgress(for: show)?.position == 123)
-        #expect(library.latestProgress(for: show)?.episode?.title == "Special")
-        #expect(library.latestProgress(for: show)?.episode?.isManuallyEntered != true)
+        #expect(library.continueWatching.isEmpty)
+        #expect(library.progress(for: request)?.position == 123)
+        #expect(library.progress(for: request)?.episode?.title == "Special")
+        #expect(library.progress(for: request)?.episode?.isManuallyEntered != true)
+        await library.flushPlaybackProgress()
         let restored = LibraryStore(directory: directory)
-        #expect(restored.latestProgress(for: show)?.episode == official)
+        #expect(restored.progress(for: request)?.episode == official)
+    }
+
+    @MainActor
+    @Test("Specials keep resume progress without replacing the regular Continue Watching episode")
+    func specialsStayOutsideContinueWatching() async {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = LibraryStore(directory: directory)
+        let regular = request(seasonNumber: 4, episodeNumber: 21)
+        let special = request(seasonNumber: 0, episodeNumber: 1)
+        library.updateProgress(request: regular, position: 100, duration: 1800)
+        library.updateProgress(request: special, position: 200, duration: 1800)
+        library.promoteToContinueWatching(special)
+        #expect(library.continueWatching.map(\.contentID) == [regular.contentID])
+        #expect(library.progress(for: special)?.position == 200)
+        library.markFinished(request: special, nextRequest: nil)
+        #expect(library.latestProgress(for: regular.media)?.episode == regular.episode)
+        #expect(library.completedSeriesRequests.isEmpty)
+        await library.flushPlaybackProgress()
+        #expect(LibraryStore(directory: directory).continueWatching.map(\.contentID) == [regular.contentID])
+    }
+
+    @MainActor
+    @Test("Marking previous regular episodes leaves specials untouched; batch unwatched affects only its season")
+    func seasonWatchedActionsExcludeSpecials() async {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = LibraryStore(directory: directory)
+        let special = request(seasonNumber: 0, episodeNumber: 1)
+        let first = request(seasonNumber: 4, episodeNumber: 20)
+        let selected = request(seasonNumber: 4, episodeNumber: 21)
+        library.markPreviousEpisodesWatched(requests: [special, first], selectedRequest: selected)
+        #expect(!library.isWatched(special.episode!, in: special.media))
+        #expect(library.isWatched(first.episode!, in: first.media))
+        library.markWatched(requests: [special, selected])
+        library.markUnwatched(requests: [first, selected])
+        #expect(library.isWatched(special.episode!, in: special.media))
+        #expect(!library.isWatched(first.episode!, in: first.media))
+        #expect(!library.isWatched(selected.episode!, in: selected.media))
+        await library.flushPlaybackProgress()
+    }
+
+    @MainActor
+    @Test("Legacy specials history recovers the last regular episode and respects removal")
+    func recoversLostLegacySelection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = LibraryStore(directory: directory)
+        let last = request(seasonNumber: 4, episodeNumber: 21)
+        let special = request(seasonNumber: 0, episodeNumber: 1)
+        library.toggleWatchlist(last.media)
+        library.markWatched(requests: [last, special])
+        await library.flushPlaybackProgress()
+        let restored = LibraryStore(directory: directory)
+        let checkpoint = try #require(restored.completedSeriesRequests.first)
+        #expect(checkpoint.episode?.seasonNumber == 4)
+        #expect(checkpoint.episode?.number == 21)
+        let next = request(seasonNumber: 4, episodeNumber: 22)
+        restored.promoteToContinueWatching(next)
+        #expect(restored.continueWatching.first?.episode?.number == 22)
+        restored.removeProgress(try #require(restored.continueWatching.first))
+        await restored.flushPlaybackProgress()
+        let dismissed = LibraryStore(directory: directory)
+        dismissed.recoverLegacySeriesSelections(additionalMedia: [last.media])
+        #expect(dismissed.completedSeriesRequests.isEmpty)
+        #expect(dismissed.continueWatching.isEmpty)
+        await dismissed.flushPlaybackProgress()
+    }
+
+    @MainActor
+    @Test("Marking the current episode watched keeps a checkpoint until next lookup succeeds")
+    func keepsCheckpointForFailedNextLookup() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = LibraryStore(directory: directory)
+        let current = request(seasonNumber: 4, episodeNumber: 21)
+        library.updateProgress(request: current, position: 1700, duration: 1800)
+        library.markWatched(request: current)
+        await library.flushPlaybackProgress()
+        let restored = LibraryStore(directory: directory)
+        #expect(restored.completedSeriesRequests.first?.episode == current.episode)
+        restored.promoteToContinueWatching(request(seasonNumber: 4, episodeNumber: 22))
+        #expect(restored.completedSeriesRequests.isEmpty)
+        #expect(restored.continueWatching.first?.episode?.number == 22)
+        await restored.flushPlaybackProgress()
+    }
+
+    @MainActor
+    @Test("A legacy special selection restores the saved regular episode on restart")
+    func restoresRegularSelectionOverLegacySpecial() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = LibraryStore(directory: directory)
+        let regular = request(seasonNumber: 4, episodeNumber: 22)
+        let special = request(seasonNumber: 0, episodeNumber: 1)
+        library.updateProgress(request: regular, position: 123, duration: 1800)
+        library.updateProgress(request: special, position: 200, duration: 1800)
+        await library.flushPlaybackProgress()
+        let legacySelection = ["test:series:show": "test:series:show:\(special.contentID)"]
+        try JSONEncoder().encode(legacySelection).write(to: directory.appending(path: "continue-watching.json"))
+        let restored = LibraryStore(directory: directory)
+        #expect(restored.continueWatching.first?.episode == regular.episode)
+        #expect(restored.latestProgress(for: regular.media)?.position == 123)
+        #expect(restored.progress(for: special)?.position == 200)
+        await restored.flushPlaybackProgress()
     }
 
     private func request(seasonNumber: Int = 1, episodeNumber: Int) -> PlaybackRequest {

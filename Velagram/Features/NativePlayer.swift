@@ -3587,7 +3587,40 @@ private actor AudioSessionController {
     }
 }
 
+@MainActor private final class PlayerVideoTapObserver: NSObject, UIGestureRecognizerDelegate {
+    var controlsVisible: () -> Bool = { true }
+    var onTap: (Bool) -> Void = { _ in }
+    private var snapshot = true
+    func install(in view: UIView) {
+        let single = UITapGestureRecognizer(target: self, action: #selector(tapped))
+        let double = UITapGestureRecognizer(target: nil, action: nil); double.numberOfTapsRequired = 2
+        single.require(toFail: double)
+        for gesture in [single, double] {
+            gesture.cancelsTouchesInView = false; gesture.delaysTouchesBegan = false
+            gesture.delegate = self; view.addGestureRecognizer(gesture)
+        }
+    }
+    @objc private func tapped() { onTap(snapshot) }
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var view = touch.view
+        while let current = view { if current is UIControl { return false }; view = current.superview }
+        snapshot = controlsVisible()
+        return true
+    }
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other is UITapGestureRecognizer
+    }
+}
+
 class PlayerControlsTrackingController: AVPlayerViewController {
+    var onManualVideoTap: ((Bool) -> Void)?
+    private let manualTapObserver = PlayerVideoTapObserver()
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        manualTapObserver.controlsVisible = { [weak self] in self?.lastControlsVisible ?? true }
+        manualTapObserver.onTap = { [weak self] visible in self?.onManualVideoTap?(visible) }
+        manualTapObserver.install(in: view)
+    }
     var onControlsVisibilityChange: ((Bool) -> Void)?
     private var visibilityTimer: Timer?
     private var lastControlsVisible: Bool?
@@ -3655,6 +3688,7 @@ struct NativePlayerController: UIViewControllerRepresentable {
     let onWillDismiss: () -> Void
     let onDismiss: () -> Void
     var onControlsVisibilityChange: ((Bool) -> Void)? = nil
+    var onManualVideoTap: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -3673,6 +3707,7 @@ struct NativePlayerController: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> LayoutAwarePlayerViewController {
         let controller = LayoutAwarePlayerViewController()
+        controller.onManualVideoTap = onManualVideoTap
         controller.onControlsVisibilityChange = { [weak coordinator = context.coordinator] visible in
             coordinator?.setControlsVisible(visible)
             onControlsVisibilityChange?(visible)

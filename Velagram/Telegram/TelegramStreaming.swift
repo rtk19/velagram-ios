@@ -48,12 +48,17 @@ actor TelegramFileReader {
         let completed: Bool
     }
     private var cachedSpans: [CachedSpan] = []
+    private var requestedStart: Int64 = 0
     private var requestedEnd: Int64 = 0
+    private var lastReadOffset: Int64?
     private var recoveredMissingCache = false
     let bufferTimeout: TimeInterval
-    init(transport: any TelegramTransport, fileID: Int, bufferTimeout: TimeInterval = 90, diagnostics: PlaybackDiagnostics? = nil) { self.transport = transport; self.fileID = fileID; self.bufferTimeout = bufferTimeout; self.diagnostics = diagnostics }
+    private let downloads: TelegramDownloads?
+    init(transport: any TelegramTransport, fileID: Int, bufferTimeout: TimeInterval = 90, diagnostics: PlaybackDiagnostics? = nil, downloads: TelegramDownloads? = nil) { self.transport = transport; self.fileID = fileID; self.bufferTimeout = bufferTimeout; self.diagnostics = diagnostics; self.downloads = downloads }
     func read(offset: Int64, count: Int) async throws -> Data {
         guard offset >= 0, count > 0 else { return Data() }
+        let seek = lastReadOffset.map { abs(offset - $0) > Self.prefetchBytes / 4 } ?? true
+        lastReadOffset = offset
         if let span = cachedSpans.last(where: { offset >= $0.start && offset < $0.end }),
            span.completed || span.end - offset >= Self.prefetchBytes / 4 {
             do {
@@ -95,10 +100,10 @@ actor TelegramFileReader {
                     continue
                 }
                 if !file.completed, available < Self.prefetchBytes / 4, offset + available < file.size,
-                   !file.downloading || requestedEnd - offset < Self.prefetchBytes / 4 {
-                    requestedEnd = offset + Self.prefetchBytes
-                    diagnostics?.event("prefetch", ["offset": Double(offset), "available": Double(available), "limit": Double(Self.prefetchBytes)])
-                    try await TelegramDownloads.shared.requestPlaybackRange(transport: transport, fileID: fileID, offset: offset, limit: Self.prefetchBytes, priority: 16, owner: downloadOwner)
+                   !file.downloading || offset < requestedStart || offset >= requestedEnd {
+                    requestedStart = offset; requestedEnd = file.size
+                    diagnostics?.event("prefetch", ["offset": Double(offset), "available": Double(available), "limit": 0])
+                    try await requestDownload(offset: offset, priority: 16)
                 }
                 cachedSpans.removeAll { $0.path == path && $0.start >= offset && $0.end <= offset + available }
                 cachedSpans.append(CachedSpan(path: path, start: offset, end: offset + available, completed: file.completed))
@@ -106,16 +111,21 @@ actor TelegramFileReader {
                 return try await Self.readCached(path: path, offset: offset, count: readCount)
             }
             if waitingID == nil { waitingID = diagnostics?.beginRead(offset, count: count) }
-            if !requested || !file.downloading {
-                diagnostics?.event("download_request", ["offset": Double(offset), "limit": Double(max(Self.prefetchBytes, Int64(count))), "active": file.downloading ? 1 : 0, "prefix_offset": Double(file.downloadOffset), "prefix_bytes": Double(file.downloadedPrefixSize)])
-                try await TelegramDownloads.shared.requestPlaybackRange(transport: transport, fileID: fileID, offset: offset, limit: max(Self.prefetchBytes, Int64(count)), priority: 32, owner: downloadOwner)
-                requestedEnd = offset + max(Self.prefetchBytes, Int64(count))
+            if (!requested && (seek || offset < requestedStart || offset >= requestedEnd)) || !file.downloading {
+                diagnostics?.event("download_request", ["offset": Double(offset), "limit": 0, "active": file.downloading ? 1 : 0, "prefix_offset": Double(file.downloadOffset), "prefix_bytes": Double(file.downloadedPrefixSize)])
+                try await requestDownload(offset: offset, priority: 32)
+                requestedStart = offset; requestedEnd = file.size
                 requested = true
             }
             try await Task.sleep(for: .milliseconds(150))
         }
         diagnostics?.event("read_timeout", ["offset": Double(offset)])
         throw TelegramError(code: 408, message: "Telegram is taking too long to buffer this file. Check the connection and retry.")
+    }
+    private func requestDownload(offset: Int64, priority: Int64) async throws {
+        let coordinator: TelegramDownloads
+        if let downloads { coordinator = downloads } else { coordinator = await TelegramDownloads.shared }
+        try await coordinator.requestPlaybackRange(transport: transport, fileID: fileID, offset: offset, limit: 0, priority: priority, owner: downloadOwner)
     }
     private nonisolated static func readCached(path: String, offset: Int64, count: Int) async throws -> Data {
         try await Task.detached(priority: .userInitiated) {
@@ -164,7 +174,7 @@ final class TelegramStreamServer: @unchecked Sendable {
 
     init(transport: any TelegramTransport, media: TelegramMedia, networkSharing: Bool = false, localFile: URL? = nil, diagnostics: PlaybackDiagnostics? = nil, onFailure: @escaping @Sendable (String) -> Void = { _ in }) throws {
         guard let id = media.fileID, media.size > 0 else { throw TelegramError(code: -1, message: "Telegram did not provide a downloadable file size.") }
-        self.cacheLease = try CacheUsage.shared.reader()
+        self.cacheLease = try CacheUsage.shared.reader(resources: CacheUsage.resources(fileID: id, chatID: media.chatID, url: localFile))
         self.diagnostics = diagnostics
         let reader = TelegramFileReader(transport: transport, fileID: id, diagnostics: diagnostics)
         let owner = reader.downloadOwner

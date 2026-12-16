@@ -273,6 +273,33 @@ struct IPTVOnDemandTests {
         #expect(source.url == good.url)
         #expect(source.headers == good.headers)
     }
+    @Test func largeCatalogScanFindsOnlyVODMovieAndSkipsLiveChannels() async throws {
+        let movie = MediaItem(id: "447365", providerID: "tmdb", kind: .movie, title: "Guardians of the Galaxy Vol. 3", releaseDate: "2023-05-03", tmdbID: 447365)
+        let context = PlaybackLookupContext(request: PlaybackRequest(media: movie, episode: nil))
+        let url = try #require(URL(string: "https://example.invalid/movie.mp4"))
+        var entries = (0..<30_000).map { index in
+            var channel = LiveChannel(id: "catalog:\(index)", name: "Unrelated Library Title \(index) 2023", url: url, group: "Catalog", guideID: "guide:\(index)")
+            channel.contentKind = index.isMultiple(of: 2) ? "movie" : nil
+            return channel
+        }
+        entries[0].name = "Guardians.of.the.Galaxy.Vol.3.2023.1080p.mkv"
+        entries[29_999].name = movie.title
+        let provider = IPTVPlaybackProvider(entries: entries, accounts: [], series: [], credentials: [:])
+        let start = Date.timeIntervalSinceReferenceDate
+        let candidates = try await provider.candidates(for: context)
+        print("IPTV VOD scanner, 30,000 mixed catalog entries: \(Date.timeIntervalSinceReferenceDate - start)s")
+        #expect(candidates.map(\.id) == ["iptv:catalog:0"])
+    }
+    @Test func movieScannerRejectsLiveRadioCatchupAndEpisodeEntriesWithMatchingNames() async throws {
+        let movie = MediaItem(id: "movie", providerID: "tmdb", kind: .movie, title: "Example Movie")
+        let entries = [nil, "radio", "catchup", "episode"].enumerated().map { index, kind in
+            var channel = LiveChannel(id: "non-vod:\(index)", name: movie.title, url: URL(string: "https://example.invalid/live")!, group: "Live", guideID: "one")
+            channel.contentKind = kind
+            return channel
+        }
+        let provider = IPTVPlaybackProvider(entries: entries, accounts: [], series: [], credentials: [:])
+        #expect(try await provider.candidates(for: PlaybackLookupContext(request: PlaybackRequest(media: movie, episode: nil))).isEmpty)
+    }
     @MainActor @Test func removalPersistsWithoutDeletingChannelOrFavorite() throws {
         let suite = "IPTVRecentTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -435,7 +462,8 @@ extension IPTVTests {
         #expect(restored.hiddenCategories == ["Kids"])
         #expect(restored.favoriteCategories == ["Sports"])
         restored.restoreCategory("Kids")
-        #expect(restored.iptvProvider().entries.count == 3)
+        #expect(restored.visibleChannels.count == 3)
+        #expect(restored.iptvProvider().entries.isEmpty)
         restored.addProfile("Other"); restored.switchProfile(try #require(restored.profiles.last))
         #expect(restored.hiddenCategories.isEmpty && restored.favoriteCategories.isEmpty)
     }
@@ -491,5 +519,57 @@ extension IPTVTests {
         store.channels = (0..<6).map { LiveChannel(id: String($0), name: String($0), url: URL(string: "https://example.test/\($0)")!, group: "News") }
         store.moveChannelSelection(["1", "4"], in: ["0", "1", "2", "3", "4", "5"], toOffset: 3)
         #expect(store.orderedChannels(store.channels).map(\.id) == ["0", "2", "1", "4", "3", "5"])
+    }
+}
+
+
+extension IPTVTests {
+    @Test func setupSelectionRequestsOnlyChosenCategoryAndSkipsEmptyKinds() async throws {
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [IPTVAPIProtocol.self]
+        let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
+        let account = IPTVAccount(id: UUID(), server: URL(string: "http://iptv-fixture.test")!, name: "Fixture",
+                                  categorySelection: ["Live TV": ["7"], "Movies": [], "Series": []])
+        let client = IPTVOnDemandClient(account: account, credentials: .init(username: "u", password: "p"), http: VelagramHTTP(session: session))
+        #expect(try await client.liveChannels().map(\.name) == ["Kids TV"])
+        // An unscoped request would return the fixture's movie/series rows.
+        #expect(try await client.movies().isEmpty)
+        let unreachable = IPTVOnDemandClient(account: IPTVAccount(id: UUID(), server: URL(string: "https://example.invalid")!, name: "None", categorySelection: ["Live TV": []]), credentials: .init(username: "u", password: "p"))
+        #expect(try await unreachable.catalogRows("get_live_streams", groups: ["4": "News"], excluding: []).isEmpty)
+        let restored = try JSONDecoder().decode(IPTVAccount.self, from: JSONEncoder().encode(account))
+        #expect(restored.categorySelection == account.categorySelection)
+    }
+    @MainActor @Test func playlistSetupSavesOnlySelectionAndPersistsOrder() throws {
+        let suite = "IPTVSetup.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = VelagramStore(defaults: defaults)
+        let parsed = PlaylistParser.parse("#EXTM3U\n#EXTINF:-1 group-title=\"Kids\",Kids\nhttps://example.test/kids.m3u8\n#EXTINF:-1 group-title=\"Sports\",Sports\nhttps://example.test/sport.m3u8\n#EXTINF:-1 group-title=\"News\",News\nhttps://example.test/news.m3u8")
+        let draft = IPTVSetupDraft.playlist(parsed)
+        #expect(store.channels.isEmpty)
+        #expect(draft.categories.count == 3)
+        store.hiddenCategories = ["Kids"]
+        try store.importPlaylistSelection(parsed, included: ["Sports", "Kids"], order: ["Sports", "Kids"])
+        #expect(!store.hiddenCategories.contains("Kids"))
+        #expect(Set(store.channels.map(\.group)) == ["Sports", "Kids"])
+        #expect(store.sortedCategories(["Kids", "Sports"]) == ["Sports", "Kids"])
+        let restored = VelagramStore(defaults: defaults)
+        #expect(restored.categoryOrder == ["Sports", "Kids"])
+        #expect(restored.channels.count == 2)
+    }
+    @Test func categorySelectionSeparatesSameIDsInDifferentCatalogs() {
+        let draft = IPTVSetupDraft(categories: [
+            .init(id: "Live TV:7", kind: "Live TV", categoryID: "7", name: "Sports"),
+            .init(id: "Movies:7", kind: "Movies", categoryID: "7", name: "Movies")
+        ])
+        #expect(draft.selection(["Live TV:7"]) == ["Live TV": ["7"], "Movies": [], "Series": []])
+    }
+}
+
+extension IPTVTests {
+    @Test func guideSelectionDoesNotKeepUnimportedChannelPrograms() throws {
+        let xml = #"<tv><programme channel="other" start="20261109120000 +0200" stop="20261109130000 +0200"><title>Other</title></programme><programme channel="chosen" start="20261109120000 +0200" stop="20261109130000 +0200"><title>Chosen</title></programme></tv>"#
+        #expect(try XMLTVParser.parse(Data(xml.utf8), includingChannelIDs: ["chosen"]).map(\.title) == ["Chosen"])
+        #expect(try XMLTVParser.parse(Data(xml.utf8), includingChannelIDs: []).isEmpty)
+        #expect(try XMLTVParser.parse(Data(xml.utf8)).count == 2)
     }
 }

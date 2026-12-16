@@ -80,19 +80,23 @@ struct ServerBrowserView: View {
                 if item.isFolder {
                     NavigationLink { ServerBrowserView(server: server, parent: item) } label: { row(item) }
                 } else {
-                    Button {
-                        openingID = item.id
-                        Task {
-                            defer { openingID = nil }
-                            do {
-                                let source = try await client.playbackSource(item)
-                                try Task.checkCancellation()
-                                playback = LiveChannel(id: "server:\(server.id):\(item.id)", name: item.Name, url: source.url, group: server.name, headers: source.headers)
-                            } catch { if !Task.isCancelled { playbackFailure = error.localizedDescription } }
-                        }
-                    } label: {
-                        HStack { row(item); if openingID == item.id { ProgressView("Preparing…") } }
-                    }.buttonStyle(.plain).disabled(openingID != nil)
+                    HStack {
+                        Button {
+                            openingID = item.id
+                            Task {
+                                defer { openingID = nil }
+                                do {
+                                    let source = try await client.playbackSource(item)
+                                    try Task.checkCancellation()
+                                    playback = LiveChannel(id: "server:\(server.id):\(item.id)", name: item.Name, url: source.url, group: server.name, headers: source.headers)
+                                } catch { if !Task.isCancelled { playbackFailure = error.localizedDescription } }
+                            }
+                        } label: {
+                            HStack { row(item); if openingID == item.id { ProgressView("Preparing…") } }
+                        }.buttonStyle(.plain).disabled(openingID != nil)
+                        Spacer(minLength: 8)
+                        RemoteSourceDownloadControl(candidate: client.downloadCandidate(item), artworkURL: client.image(item))
+                    }
                 }
             }
             if !loading && failure == nil && items.isEmpty { ContentUnavailableView.search(text: query) }

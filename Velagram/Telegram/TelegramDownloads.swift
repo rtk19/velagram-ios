@@ -37,6 +37,31 @@ struct TelegramSavedDownload: Identifiable, Codable, Hashable, Sendable {
 }
 
 /// Transfer measurements are independent of playback/resume progress.
+struct TelegramDownloadRetry {
+    private var attempts = 0
+    private var previousBytes: Int64 = -1
+    mutating func delay(downloadedBytes: Int64) -> Double? {
+        if downloadedBytes > previousBytes { attempts = 0; previousBytes = downloadedBytes }
+        guard attempts < 3 else { return nil }
+        let delay = 0.5 * pow(2, Double(attempts))
+        attempts += 1
+        return delay
+    }
+}
+
+/// TDLib already pipelines file parts. Only recover a genuinely stalled
+/// transfer, never rotate offsets on a healthy download or an active player.
+struct TelegramDownloadStall {
+    private var bytes: Int64 = -1
+    private var progressedAt: TimeInterval = 0
+    private var recoveries = 0
+    mutating func shouldRecover(received: Int64, now: TimeInterval) -> Bool {
+        if received > bytes { bytes = received; progressedAt = now; recoveries = 0; return false }
+        guard recoveries < 3, now - progressedAt >= 20 * pow(2, Double(recoveries)) else { return false }
+        recoveries += 1; progressedAt = now; return true
+    }
+}
+
 struct DownloadTransferProgress: Equatable, Sendable {
     var received: Int64
     var total: Int64
@@ -149,6 +174,10 @@ enum OfflineLibraryIndex {
     static func sameRelease(_ lhs: TelegramMedia, _ rhs: TelegramMedia) -> Bool {
         if lhs.id == rhs.id { return true }
         guard lhs.chatID != 0, rhs.chatID != 0 else { return false }
+        // Most source rows describe differently sized releases. Do not compile
+        // and run filename normalization for each saved-file comparison.
+        if let unique = lhs.remoteUniqueID, !unique.isEmpty, unique == rhs.remoteUniqueID { return true }
+        guard lhs.size > 0, lhs.size == rhs.size else { return false }
         return TelegramReleaseGroup.group([lhs, rhs]).count == 1
     }
     static func titles(_ sources: [OfflineLibrarySource]) -> [OfflineLibraryTitle] {
@@ -181,16 +210,52 @@ enum OfflineLibraryIndex {
 @MainActor @Observable final class TelegramDownloads {
     static let shared = TelegramDownloads()
     var saved: [TelegramSavedDownload] = []
-    var active: [Int: TelegramMedia] = [:]
+    var active: [Int: TelegramMedia] = [:] { didSet { notifyDownloadActivity() } }
     var errors: [Int: String] = [:]
-    var webActive: Set<String> = []
+    var webActive: Set<String> = [] { didSet { notifyDownloadActivity() } }
     var webErrors: [String: String] = [:]
     var webProgress: [String: Double] = [:]
     var webTitles: [String: String] = [:]
     var webRequests: [String: PlaybackRequest] = [:]
     var webProviders: [String: String] = [:]
-    var partialFiles: [Int: TelegramFile] = [:]
-    var transferProgress: [String: DownloadTransferProgress] = [:]
+    var partialFiles: [Int: TelegramFile] = [:] { didSet { schedulePartialPersistence() } }
+    var transferProgress: [String: DownloadTransferProgress] = [:] { didSet { notifyDownloadActivity() } }
+    var backgroundStatus: String?
+    private func notifyDownloadActivity() {
+        guard self === Self.shared else { return }
+        DownloadActivityController.shared.downloadsChanged(self)
+    }
+    func activityErrorIDs() -> Set<String> {
+        Set((errors.keys.map { "telegram:\($0)" } + webErrors.keys.map { "web:" + $0 }).map(DownloadActivityAssets.itemID))
+    }
+    func activityRecords() -> [DownloadActivityRecord] {
+        func record(id: String, title: String, request: PlaybackRequest?, media: TelegramMedia?) -> DownloadActivityRecord {
+            let progress = transferProgress[id]
+            let subtitle: String
+            if let episode = request?.episode {
+                subtitle = String(format: "Season %d · Episode %d", episode.seasonNumber, episode.number)
+            } else if request?.media.kind == .movie {
+                subtitle = "Movie" + (request?.media.releaseDate.map { " · " + $0.prefix(4) } ?? "")
+            } else if let episode = media?.episode {
+                subtitle = String(format: "Season %d · Episode %d", episode.season, episode.episode)
+            } else { subtitle = "Saving for offline playback" }
+            let local = media.flatMap { item in saved.first { OfflineLibraryIndex.sameRelease($0.media, item) }?.rowArtworkURL }
+                ?? media?.thumbnailFileID.flatMap { TelegramStore.shared.thumbnails[$0] }.map { URL(fileURLWithPath: $0) }
+            let row = DownloadActivityItem(id: DownloadActivityAssets.itemID(id), title: String((request?.media.title ?? title).prefix(120)), detail: subtitle,
+                                           received: progress?.received ?? 0, total: progress?.total ?? media?.size ?? 0,
+                                           fraction: progress?.fraction, artwork: nil)
+            return DownloadActivityRecord(item: row, remoteArtwork: request?.episode?.posterURL ?? request?.media.posterURL, localArtwork: local)
+        }
+        let telegram = active.sorted { $0.key < $1.key }.map { id, media in
+            record(id: "telegram:\(id)", title: media.title, request: tracked[id]?.1, media: media)
+        }
+        let web = webActive.sorted().map { id in record(id: "web:" + id, title: webTitles[id] ?? "Video download", request: webRequests[id], media: nil) }
+        return telegram + web
+    }
+    func pauseOfflineTransfers() {
+        for id in Array(active.keys) { cancel(id, store: TelegramStore.shared) }
+        for id in Array(webActive) { cancelWeb(id) }
+    }
     private var transferSamples: [String: (bytes: Int64, time: TimeInterval)] = [:]
     private var rawTracked: [Int: TelegramMedia] = [:]
     private var tracked: [Int: (TelegramMedia, PlaybackRequest)] = [:]
@@ -200,14 +265,35 @@ enum OfflineLibraryIndex {
     private var deleting: Set<Int> = []
     private var playbackOwners: [Int: Set<UUID>] = [:]
     private var fileOperations: [Int: (UUID, Task<Void, Error>)] = [:]
-    private var manifest: URL { TelegramSavedDownload.directory.appending(path: "downloads.json") }
+    private let stateDirectory: URL
+    private var partialWrite: Task<Void, Never>?
+    private var lastPartialWrite = Date.distantPast
+    private var manifest: URL { stateDirectory.appending(path: "downloads.json") }
+    private var partialsURL: URL { stateDirectory.appending(path: "partials.json") }
+    private func schedulePartialPersistence() {
+        if Date().timeIntervalSince(lastPartialWrite) > 2 { flushPartialState(); return }
+        guard partialWrite == nil else { return }
+        partialWrite = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            self?.partialWrite = nil; self?.flushPartialState()
+        }
+    }
+    func flushPartialState() {
+        lastPartialWrite = .now
+        let known = partialFiles.values.filter { tracked[$0.id] != nil || rawTracked[$0.id] != nil }
+        do {
+            try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(Array(known)).write(to: partialsURL, options: .atomic)
+        } catch { /* TDLib remains authoritative; refreshKnownFiles can recover the snapshot. */ }
+    }
     private struct Association: Codable {
         let media: TelegramMedia
         let title: MediaItem?
         let episode: MediaEpisode?
     }
-    private var associationsURL: URL { TelegramSavedDownload.directory.appending(path: "metadata.json") }
-    init() {
+    private var associationsURL: URL { stateDirectory.appending(path: "metadata.json") }
+    init(directory: URL? = nil) {
+        stateDirectory = directory ?? TelegramSavedDownload.directory
         reload()
         if let data = try? Data(contentsOf: associationsURL), let values = try? JSONDecoder().decode([Association].self, from: data) {
             for value in values {
@@ -216,6 +302,16 @@ enum OfflineLibraryIndex {
                     else { rawTracked[id] = value.media }
                 }
             }
+        }
+        if let data = try? Data(contentsOf: partialsURL), let files = try? JSONDecoder().decode([TelegramFile].self, from: data) {
+            var restored: [Int: TelegramFile] = [:]
+            for var file in files where file.downloadedSize > 0 && !file.completed {
+                guard tracked[file.id] != nil || rawTracked[file.id] != nil,
+                      let path = TelegramFileReader.readablePath(file.localPath) else { continue }
+                file.localPath = path; file.downloading = false
+                restored[file.id] = file
+            }
+            partialFiles = restored
         }
     }
     func reload() {
@@ -257,7 +353,7 @@ enum OfflineLibraryIndex {
     func knownTelegram(for request: PlaybackRequest, store: TelegramStore) -> [TelegramMedia] {
         tracked.values.compactMap { media, stored in
             guard matches(stored, request), let id = media.fileID,
-                  (store.files[id] ?? partialFiles[id])?.downloadedSize ?? 0 > 0 else { return nil }
+                  max(store.files[id]?.downloadedSize ?? 0, partialFiles[id]?.downloadedSize ?? 0) > 0 else { return nil }
             return media
         }
     }
@@ -319,36 +415,129 @@ enum OfflineLibraryIndex {
         }
         try await fileOperation(fileID) { [self] in
             guard owner?.isClosed != true else { throw CancellationError() }
-            guard active[fileID] == nil else { return }
             guard !deleting.contains(fileID), !cancelling.contains(fileID) else { throw CancellationError() }
-            _ = try await transport.call("downloadFile", ["file_id": .integer(Int64(fileID)), "priority": .integer(priority), "offset": .integer(offset), "limit": .integer(limit), "synchronous": .bool(false)])
+            _ = try await transport.call("downloadFile", ["file_id": .integer(Int64(fileID)), "priority": .integer(priority), "offset": .integer(offset), "limit": .integer(active[fileID] == nil ? limit : 0), "synchronous": .bool(false)])
         }
     }
     func endPlayback(transport: any TelegramTransport, fileID: Int, owner: TelegramPlaybackDownloadOwner) async {
         owner.close()
-        guard playbackOwners[fileID]?.remove(owner.id) != nil else { return }
+        playbackOwners[fileID]?.remove(owner.id)
         if playbackOwners[fileID]?.isEmpty == true { playbackOwners[fileID] = nil }
         try? await fileOperation(fileID) { [self] in
             guard playbackOwners[fileID] == nil, active[fileID] == nil else { return }
             _ = try await transport.call("cancelDownloadFile", ["file_id": .integer(Int64(fileID)), "only_if_pending": .bool(false)])
         }
     }
-    func startOfflineTransfer(transport: any TelegramTransport, fileID: Int) async throws {
+    func startOfflineTransfer(transport: any TelegramTransport, fileID: Int, recoveringStall: Bool = false) async throws {
         try Task.checkCancellation()
         try await fileOperation(fileID) { [self] in
             guard active[fileID] != nil, !deleting.contains(fileID), !cancelling.contains(fileID) else { throw CancellationError() }
+            if recoveringStall {
+                guard playbackOwners[fileID] == nil else { return }
+                _ = try await transport.call("cancelDownloadFile", ["file_id": .integer(Int64(fileID)), "only_if_pending": .bool(false)])
+            }
             _ = try await transport.call("downloadFile", ["file_id": .integer(Int64(fileID)), "priority": .integer(8), "offset": .integer(0), "limit": .integer(0), "synchronous": .bool(false)])
         }
     }
+    func stopActiveTransfers(store: TelegramStore) async {
+        let ids = Set(active.keys).union(playbackOwners.keys)
+        let pendingWeb = Array(webTasks.values)
+        for task in pendingWeb { task.cancel() }
+        for id in ids { cancel(id, store: store) }
+        for id in ids {
+            try? await fileOperation(id) {
+                _ = try await store.transport.call("cancelDownloadFile", ["file_id": .integer(Int64(id)), "only_if_pending": .bool(false)])
+            }
+        }
+        for task in pendingWeb { await task.value }
+    }
+
+    /// Removes every known release of this episode, including partial transfers.
+    private func episodeMedia(_ requests: [PlaybackRequest]) -> [TelegramMedia] {
+        let associated = tracked.values.filter { pair in requests.contains { matches(pair.1, $0) } }.map { $0.0 }
+        return associated + saved.filter { record in requests.contains { record.matches($0) } }.map(\.media)
+    }
+    private func episodeThumbnails(_ requests: [PlaybackRequest]) -> Set<Int> {
+        let media = episodeMedia(requests), ids = Set(media.map(\.id))
+        let retained = Set((tracked.values.map { $0.0 } + Array(rawTracked.values) + saved.map(\.media))
+            .filter { !ids.contains($0.id) }.compactMap(\.thumbnailFileID))
+        return Set(media.compactMap(\.thumbnailFileID)).subtracting(retained)
+    }
+    private func episodeActivityIDs(_ requests: [PlaybackRequest]) -> Set<String> {
+        let telegram = episodeMedia(requests).compactMap(\.fileID).map { "telegram:\($0)" }
+        let savedIDs = saved.filter { record in requests.contains { record.matches($0) } }.compactMap(\.sourceID)
+        let incoming = webRequests.filter { _, stored in requests.contains { matches(stored, $0) } }.map(\.key)
+        return Set((telegram + (savedIDs + incoming).map { "web:" + $0 }).map(DownloadActivityAssets.itemID))
+    }
+    func episodeStorageBytes(_ requests: [PlaybackRequest], store: TelegramStore) -> Int64 {
+        var urls = Set<URL>()
+        for media in episodeMedia(requests) {
+            if let id = media.fileID, let file = store.files[id] ?? partialFiles[id],
+               let path = TelegramFileReader.readablePath(file.localPath) { urls.insert(URL(fileURLWithPath: path)) }
+        }
+        let records = saved.filter { record in requests.contains { record.matches($0) } }
+        let keptArtwork = Set(saved.filter { record in !requests.contains { record.matches($0) } }.flatMap(\.artworkFilenames))
+        for record in records {
+            urls.insert(record.url)
+            for name in Set(record.artworkFilenames).subtracting(keptArtwork) { urls.insert(TelegramSavedDownload.directory.appending(path: name)) }
+        }
+        for id in episodeThumbnails(requests) {
+            if let path = store.thumbnails[id] { urls.insert(URL(fileURLWithPath: path)) }
+        }
+        for id in episodeActivityIDs(requests) {
+            if let url = DownloadActivityAssets.url(DownloadActivityAssets.artworkFilename(id)) { urls.insert(url) }
+        }
+        let incoming = webActive.filter { id in webRequests[id].map { stored in requests.contains { matches(stored, $0) } } ?? false }
+            .reduce(Int64(0)) { $0 + (transferProgress["web:" + $1]?.received ?? 0) }
+        return incoming + urls.reduce(0) { $0 + Self.allocatedBytes($1) }
+    }
+    private static func allocatedBytes(_ url: URL) -> Int64 {
+        if let value = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey, .fileSizeKey]), value.isRegularFile == true {
+            return Int64(value.totalFileAllocatedSize ?? value.fileAllocatedSize ?? value.fileSize ?? 0)
+        }
+        let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileAllocatedSizeKey])
+        var bytes: Int64 = 0
+        while let child = files?.nextObject() as? URL {
+            if let value = try? child.resourceValues(forKeys: [.isRegularFileKey, .fileAllocatedSizeKey]), value.isRegularFile == true { bytes += Int64(value.fileAllocatedSize ?? 0) }
+        }
+        return bytes
+    }
+    func deleteEpisodeArtifacts(_ request: PlaybackRequest, store: TelegramStore) async throws {
+        let thumbnails = episodeThumbnails([request])
+        let activityIDs = episodeActivityIDs([request])
+        try await deleteEpisode(request, store: store)
+        DownloadActivityController.shared.removeArtwork(itemIDs: activityIDs)
+        for id in thumbnails {
+            _ = try await store.transport.call("deleteFile", ["file_id": .integer(Int64(id))])
+            store.thumbnails[id] = nil; store.files[id] = nil
+        }
+        flushPartialState()
+    }
+
+    func deleteEpisode(_ request: PlaybackRequest, store: TelegramStore) async throws {
+        let telegram = tracked.values.filter { matches($0.1, request) }.map { $0.0 }
+            + saved.filter { $0.matches(request) && $0.media.fileID != nil }.map(\.media)
+        let webIDs = webRequests.filter { matches($0.value, request) }.map(\.key)
+        let pendingWeb = webIDs.compactMap { webTasks[$0] }
+        for id in webIDs { cancelWeb(id) }
+        for task in pendingWeb { await task.value }
+        for media in telegram { try await deleteSource(media, store: store) }
+        for record in saved.filter({ $0.matches(request) && $0.media.fileID == nil }) {
+            try remove(record)
+        }
+    }
+
     func deleteSource(_ media: TelegramMedia, store: TelegramStore) async throws {
         let copies = saved.filter { OfflineLibraryIndex.sameRelease($0.media, media) }
         let ids = Set(([media] + copies.map(\.media) + Array(rawTracked.values) + tracked.values.map { $0.0 }).filter { OfflineLibraryIndex.sameRelease($0, media) }.compactMap(\.fileID))
+        guard !ids.isEmpty || !copies.isEmpty else { return }
         guard deleting.isDisjoint(with: ids) else { return }
         deleting.formUnion(ids); defer { deleting.subtract(ids) }
         let pending = ids.compactMap { tasks[$0] }
         for id in ids { tasks[id]?.cancel() }
         for task in pending { await task.value }
-        let lease = try CacheUsage.shared.eviction(); defer { lease.release() }
+        let resources = ids.reduce(into: Set<String>()) { $0.formUnion(CacheUsage.resources(fileID: $1)) }.union(copies.flatMap { CacheUsage.resources(fileID: $0.media.fileID, url: $0.url) })
+        let lease = try CacheUsage.shared.eviction(resources: resources); defer { lease.release() }
         for id in ids {
             _ = try await store.transport.call("cancelDownloadFile", ["file_id": .integer(Int64(id)), "only_if_pending": .bool(false)])
             _ = try await store.transport.call("deleteFile", ["file_id": .integer(Int64(id))])
@@ -396,32 +585,53 @@ enum OfflineLibraryIndex {
     }
 
     func available(for request: PlaybackRequest) -> [TelegramSavedDownload] {
-        OfflineLibraryIndex.unique(saved.filter { FileManager.default.fileExists(atPath: $0.url.path) }).filter { $0.matches(request) }.sorted { !$0.isCached && $1.isCached }
+        OfflineLibraryIndex.unique(saved.filter { $0.matches(request) && FileManager.default.fileExists(atPath: $0.url.path) }).sorted { !$0.isCached && $1.isCached }
     }
     func track(_ media: TelegramMedia, request: PlaybackRequest, store: TelegramStore) {
         guard let id = media.fileID else { return }
         let changed = tracked[id]?.0 != media || tracked[id]?.1 != request
-        tracked[id] = (media, request)
+        if changed { tracked[id] = (media, request) }
         if changed {
             do {
                 try FileManager.default.createDirectory(at: TelegramSavedDownload.directory, withIntermediateDirectories: true)
                 try persistAssociations()
             } catch { errors[id] = "Could not save offline metadata: " + error.localizedDescription }
         }
-        for index in saved.indices where OfflineLibraryIndex.sameRelease(saved[index].media, media) {
+        var savedChanged = false
+        for index in saved.indices where (saved[index].catalogMedia != request.media || saved[index].catalogEpisode != request.episode) && OfflineLibraryIndex.sameRelease(saved[index].media, media) {
             saved[index].catalogMedia = request.media; saved[index].catalogEpisode = request.episode
+            savedChanged = true
         }
-        if saved.contains(where: { OfflineLibraryIndex.sameRelease($0.media, media) }) { try? persist() }
+        if savedChanged { try? persist() }
         if let file = store.files[id] { completed(file) }
+        if changed, partialFiles[id] != nil { schedulePartialPersistence() }
+    }
+    /// A scan publishes many matches at once. Save their associations once per
+    /// batch rather than encoding the entire catalog for every source row.
+    func trackCachedSources(_ media: [TelegramMedia], request: PlaybackRequest, store: TelegramStore) {
+        var changed = false, savedChanged = false
+        for item in media {
+            guard let id = item.fileID, let file = store.files[id], file.downloadedSize > 0 else { continue }
+            if tracked[id]?.0 != item || tracked[id]?.1 != request {
+                tracked[id] = (item, request); changed = true
+            }
+            for index in saved.indices where (saved[index].catalogMedia != request.media || saved[index].catalogEpisode != request.episode) && OfflineLibraryIndex.sameRelease(saved[index].media, item) {
+                saved[index].catalogMedia = request.media; saved[index].catalogEpisode = request.episode; savedChanged = true
+            }
+            if partialFiles[id] != file { completed(file) }
+        }
+        if changed { try? persistAssociations(); flushPartialState() }
+        if savedChanged { try? persist() }
     }
     func trackRaw(_ media: TelegramMedia, store: TelegramStore) {
         guard let id = media.fileID else { return }
         rawTracked[id] = media
         do { try persistAssociations() } catch { errors[id] = error.localizedDescription }
         if let file = store.files[id] { completed(file) }
+        if partialFiles[id] != nil { flushPartialState() }
     }
     private func persistAssociations() throws {
-        try FileManager.default.createDirectory(at: TelegramSavedDownload.directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
         let values = tracked.values.map { Association(media: $0.0, title: $0.1.media, episode: $0.1.episode) } +
             rawTracked.filter { tracked[$0.key] == nil }.values.map { Association(media: $0, title: nil, episode: nil) }
         try JSONEncoder().encode(values).write(to: associationsURL, options: .atomic)
@@ -472,67 +682,72 @@ enum OfflineLibraryIndex {
         }
     }
     func begin(_ candidate: PlaybackCandidate, request: PlaybackRequest) {
-        guard !webActive.contains(candidate.id), !saved.contains(where: { $0.sourceID == candidate.id && $0.matches(request) }) else { return }
+        guard !webActive.contains(candidate.id), !available(for: request).contains(where: { $0.sourceID == candidate.id }) else { return }
         webActive.insert(candidate.id); webErrors[candidate.id] = nil; webProgress[candidate.id] = nil; webTitles[candidate.id] = candidate.preference.serverName
         webRequests[candidate.id] = request; webProviders[candidate.id] = candidate.providerName
         updateProgress("web:" + candidate.id, received: 0, total: candidate.displayMetadata?.sizeBytes ?? 0)
         webTasks[candidate.id] = Task { [self] in
             defer { webActive.remove(candidate.id); webTasks[candidate.id] = nil; webProgress[candidate.id] = nil; webTitles[candidate.id] = nil; webRequests[candidate.id] = nil; webProviders[candidate.id] = nil; finishProgress("web:" + candidate.id) }
             do {
-                let lease = try await CacheUsage.shared.waitForReader(); defer { lease.release() }
-                let source = try await candidate.resolve()
-                if ["m3u8", "m3u"].contains(source.url.pathExtension.lowercased()) {
-                    try await saveHLS(source, candidate: candidate, request: request)
-                    return
+                let lease = try await CacheUsage.shared.waitForReader(resources: ["download:web:" + candidate.id]); defer { lease.release() }
+                try await candidate.saveForOffline { [self] source in
+                    try await self.saveRemote(source, candidate: candidate, request: request)
                 }
-                if source.url.pathExtension.lowercased() == "mpd" {
-                    throw TelegramError(code: -1, message: "This source uses DASH, which iOS cannot save for offline playback. Try another source for this title.")
-                }
-                var downloadRequest = URLRequest(url: source.url)
-                source.headers.forEach { downloadRequest.setValue($0.value, forHTTPHeaderField: $0.key) }
-                transferSamples["web:" + candidate.id] = (0, ProcessInfo.processInfo.systemUptime)
-                let progress = OfflineDownloadProgress { [weak self] received, expected in
-                    Task { @MainActor [weak self] in
-                        guard self?.webActive.contains(candidate.id) == true else { return }
-                        self?.webProgress[candidate.id] = expected > 0 ? min(1, Double(received) / Double(expected)) : nil
-                        self?.updateProgress("web:" + candidate.id, received: received, total: expected)
-                    }
-                }
-                let (temporary, response) = try await URLSession.shared.download(for: downloadRequest, delegate: progress)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw AppError.noStream }
-                let mime = (http.mimeType ?? "").lowercased()
-                if mime.contains("mpegurl") {
-                    try? FileManager.default.removeItem(at: temporary)
-                    try await saveHLS(source, candidate: candidate, request: request)
-                    return
-                }
-                defer { try? FileManager.default.removeItem(at: temporary) }
-                let supported = ["mp4", "mkv", "mov", "m4v", "webm", "avi", "ts"]
-                let suggestedExtension = (response.suggestedFilename as NSString?)?.pathExtension.lowercased() ?? ""
-                let ext = supported.contains(suggestedExtension) ? suggestedExtension : source.url.pathExtension.lowercased()
-                guard !mime.contains("mpegurl"), !mime.contains("dash"),
-                      mime.hasPrefix("video/") || mime == "application/octet-stream" || mime == "application/x-matroska" || (mime.isEmpty && supported.contains(ext)) else {
-                    throw TelegramError(code: -1, message: "This source is not a downloadable video file. Choose a file source for offline viewing.")
-                }
-                let bytes = try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber
-                guard let bytes, bytes.int64Value > 0,
-                      response.expectedContentLength <= 0 || bytes.int64Value == response.expectedContentLength else { throw AppError.noStream }
-                try Task.checkCancellation()
-                let mimeExtensions = ["video/x-matroska": "mkv", "application/x-matroska": "mkv", "video/webm": "webm", "video/mp2t": "ts", "video/quicktime": "mov", "video/x-msvideo": "avi"]
-                let fileExtension = supported.contains(ext) ? ext : (mimeExtensions[mime] ?? "mp4")
-                let filename = UUID().uuidString + "." + fileExtension
-                try FileManager.default.createDirectory(at: TelegramSavedDownload.directory, withIntermediateDirectories: true)
-                let destination = TelegramSavedDownload.directory.appending(path: filename)
-                try FileManager.default.moveItem(at: temporary, to: destination)
-                let media = TelegramMedia(chatID: 0, messageID: Int64.random(in: 1...Int64.max), fileID: nil, name: request.displayTitle + "." + fileExtension, caption: candidate.providerName, date: .now, size: bytes.int64Value, duration: 0, mimeType: http.mimeType ?? "video/mp4", thumbnailFileID: nil, kind: .video, remoteURL: nil)
-                saved.insert(TelegramSavedDownload(media: media, filename: filename, savedAt: .now, catalogMedia: request.media, catalogEpisode: request.episode, sourceID: candidate.id), at: 0)
-                do { try persist() } catch {
-                    saved.removeAll { $0.id == media.id }; try? FileManager.default.removeItem(at: destination); throw error
-                }
-                await saveArtwork(mediaID: media.id, request: request)
             } catch { if !Task.isCancelled { webErrors[candidate.id] = error.localizedDescription } }
         }
     }
+    private func saveRemote(_ source: PlaybackSource, candidate: PlaybackCandidate, request: PlaybackRequest) async throws {
+        if ["m3u8", "m3u"].contains(source.url.pathExtension.lowercased()) {
+            try await saveHLS(source, candidate: candidate, request: request)
+            return
+        }
+        if source.url.pathExtension.lowercased() == "mpd" {
+            throw TelegramError(code: -1, message: "This source uses DASH, which iOS cannot save for offline playback. Try another source for this title.")
+        }
+        var downloadRequest = URLRequest(url: source.url)
+        source.headers.forEach { downloadRequest.setValue($0.value, forHTTPHeaderField: $0.key) }
+        transferSamples["web:" + candidate.id] = (0, ProcessInfo.processInfo.systemUptime)
+        let progress = OfflineDownloadProgress { [weak self] received, expected in
+            Task { @MainActor [weak self] in
+                guard self?.webActive.contains(candidate.id) == true else { return }
+                self?.webProgress[candidate.id] = expected > 0 ? min(1, Double(received) / Double(expected)) : nil
+                self?.updateProgress("web:" + candidate.id, received: received, total: expected)
+            }
+        }
+        let (temporary, response) = try await URLSession.shared.download(for: downloadRequest, delegate: progress)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw AppError.noStream }
+        let mime = (http.mimeType ?? "").lowercased()
+        if mime.contains("mpegurl") {
+            try? FileManager.default.removeItem(at: temporary)
+            try await saveHLS(source, candidate: candidate, request: request)
+            return
+        }
+        let supported = ["mp4", "mkv", "mov", "m4v", "webm", "avi", "ts"]
+        let suggestedExtension = (response.suggestedFilename as NSString?)?.pathExtension.lowercased() ?? ""
+        let ext = supported.contains(suggestedExtension) ? suggestedExtension : source.url.pathExtension.lowercased()
+        guard !mime.contains("mpegurl"), !mime.contains("dash"),
+              mime.hasPrefix("video/") || mime == "application/octet-stream" || mime == "application/x-matroska" || (mime.isEmpty && supported.contains(ext)) else {
+            throw TelegramError(code: -1, message: "This source is not a downloadable video file. Choose a file source for offline viewing.")
+        }
+        let bytes = try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber
+        guard let bytes, bytes.int64Value > 0,
+              response.expectedContentLength <= 0 || bytes.int64Value == response.expectedContentLength else { throw AppError.noStream }
+        try Task.checkCancellation()
+        let mimeExtensions = ["video/x-matroska": "mkv", "application/x-matroska": "mkv", "video/webm": "webm", "video/mp2t": "ts", "video/quicktime": "mov", "video/x-msvideo": "avi"]
+        let fileExtension = supported.contains(ext) ? ext : (mimeExtensions[mime] ?? "mp4")
+        let filename = UUID().uuidString + "." + fileExtension
+        try FileManager.default.createDirectory(at: TelegramSavedDownload.directory, withIntermediateDirectories: true)
+        let destination = TelegramSavedDownload.directory.appending(path: filename)
+        try FileManager.default.moveItem(at: temporary, to: destination)
+        let media = TelegramMedia(chatID: 0, messageID: Int64.random(in: 1...Int64.max), fileID: nil, name: request.displayTitle + "." + fileExtension, caption: candidate.providerName, date: .now, size: bytes.int64Value, duration: 0, mimeType: http.mimeType ?? "video/mp4", thumbnailFileID: nil, kind: .video, remoteURL: nil)
+        saved.insert(TelegramSavedDownload(media: media, filename: filename, savedAt: .now, catalogMedia: request.media, catalogEpisode: request.episode, sourceID: candidate.id), at: 0)
+        do { try persist() } catch {
+            saved.removeAll { $0.id == media.id }; try? FileManager.default.removeItem(at: destination); throw error
+        }
+        await saveArtwork(mediaID: media.id, request: request)
+    }
+
     private func saveHLS(_ source: PlaybackSource, candidate: PlaybackCandidate, request: PlaybackRequest) async throws {
         let downloader = OfflineHLSDownload()
         let location = try await downloader.download(source: source, title: request.displayTitle) { [weak self] fraction in
@@ -590,12 +805,14 @@ enum OfflineLibraryIndex {
             defer { self?.tasks[id] = nil; self?.active[id] = nil; self?.finishProgress("telegram:\(id)") }
             do {
                 guard let self else { return }
-                let lease = try await CacheUsage.shared.waitForReader(); defer { lease.release() }
+                let lease = try await CacheUsage.shared.waitForReader(resources: CacheUsage.resources(fileID: id, chatID: media.chatID)); defer { lease.release() }
                 if let cached = saved.first(where: { OfflineLibraryIndex.sameRelease($0.media, media) && $0.isCached }), FileManager.default.fileExists(atPath: cached.url.path) {
                     updateProgress("telegram:\(id)", received: cached.media.size, total: cached.media.size)
                     try await saveCompleted(media, path: cached.url.path, id: id); return
                 }
                 try await startOfflineTransfer(transport: store.transport, fileID: id)
+                var retry = TelegramDownloadRetry()
+                var stall = TelegramDownloadStall()
                 while true {
                     try Task.checkCancellation()
                     let response = try await store.transport.call("getFile", ["file_id": .integer(Int64(id))])
@@ -605,7 +822,19 @@ enum OfflineLibraryIndex {
                     if file.completed {
                         try await self.saveCompleted(media, path: file.localPath, id: id); break
                     }
-                    if !file.downloading { throw TelegramError(code: -1, message: "Download stopped. Tap Download to retry.") }
+                    if file.downloading, self.playbackOwners[id] == nil,
+                       stall.shouldRecover(received: file.downloadedSize, now: ProcessInfo.processInfo.systemUptime) {
+                        try await startOfflineTransfer(transport: store.transport, fileID: id, recoveringStall: true)
+                    }
+                    if !file.downloading {
+                        guard let delay = retry.delay(downloadedBytes: file.downloadedSize) else {
+                            throw TelegramError(code: -1, message: "Download stopped after retrying. Tap Download to retry.")
+                        }
+                        try await Task.sleep(for: .seconds(delay))
+                        try Task.checkCancellation()
+                        try await startOfflineTransfer(transport: store.transport, fileID: id)
+                        continue
+                    }
                     try await Task.sleep(for: .milliseconds(500))
                 }
             } catch { if !Task.isCancelled { self?.errors[id] = error.localizedDescription } }
@@ -631,8 +860,12 @@ enum OfflineLibraryIndex {
         }
         if previous?.artworkFilename == nil, let request { await saveArtwork(mediaID: media.id, request: request) }
     }
-    func cancelWeb(_ id: String) { webTasks[id]?.cancel() }
+    func cancelWeb(_ id: String) {
+        if self === Self.shared, webActive.contains(id) { DownloadActivityController.shared.noteCancellation("web:" + id) }
+        webTasks[id]?.cancel()
+    }
     func cancel(_ id: Int, store: TelegramStore) {
+        if self === Self.shared, active[id] != nil { DownloadActivityController.shared.noteCancellation("telegram:\(id)") }
         guard cancelling.insert(id).inserted else { return }
         let task = tasks[id]
         task?.cancel()
@@ -644,15 +877,18 @@ enum OfflineLibraryIndex {
     }
     func remove(_ item: TelegramSavedDownload) throws {
         guard !item.isCached else { throw TelegramError(code: -1, message: "Use Settings → Cache & Storage to clear cached videos.") }
-        let lease = try CacheUsage.shared.eviction(); defer { lease.release() }
         let copies = saved.filter { !$0.isCached && OfflineLibraryIndex.sameRelease($0.media, item.media) }
+        let resources = Set(copies.flatMap { CacheUsage.resources(fileID: $0.media.fileID, url: $0.url) })
+        let lease = try CacheUsage.shared.eviction(resources: resources); defer { lease.release() }
         for copy in copies where FileManager.default.fileExists(atPath: copy.url.path) { try FileManager.default.removeItem(at: copy.url) }
         let ids = Set(copies.map(\.id)); saved.removeAll { ids.contains($0.id) && !$0.isCached }
         cleanupArtwork(copies); try persist()
     }
     func clearDownloads() throws {
-        let lease = try CacheUsage.shared.eviction(); defer { lease.release() }
         let copies = saved.filter { !$0.isCached }
+        guard !copies.isEmpty else { return }
+        let resources = Set(copies.flatMap { CacheUsage.resources(fileID: $0.media.fileID, url: $0.url) })
+        let lease = try CacheUsage.shared.eviction(resources: resources); defer { lease.release() }
         for item in copies where FileManager.default.fileExists(atPath: item.url.path) { try FileManager.default.removeItem(at: item.url) }
         saved.removeAll { !$0.isCached }; cleanupArtwork(copies); try persist()
     }

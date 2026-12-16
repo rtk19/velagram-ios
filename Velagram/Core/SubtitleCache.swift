@@ -59,6 +59,7 @@ actor SubtitleRenditionCache {
     private var pendingRefreshes: [PendingRefresh] = []
     private var queuedRefreshKeys: Set<StableKey> = []
     private var activeRefreshCount = 0
+    private var activeRefreshKeys: Set<StableKey> = []
     private let maximumConcurrentRefreshes = 6
 
     init(
@@ -176,6 +177,8 @@ actor SubtitleRenditionCache {
         inFlight[key] = task
         do {
             let rendition = try await task.value
+            try Task.checkCancellation()
+            guard inFlight[key] != nil else { throw CancellationError() }
             inFlight[key] = nil
             store(rendition: rendition, contentID: contentID, now: now)
             return rendition
@@ -222,13 +225,30 @@ actor SubtitleRenditionCache {
         }
     }
 
+    func storageBytes(contentIDs: Set<String>) -> Int64 {
+        contentIDs.reduce(0) { total, id in
+            let urls = (try? fileManager.contentsOfDirectory(at: contentDirectory(for: id), includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return total + urls.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        }
+    }
+    func remove(contentIDs: Set<String>) {
+        memory = memory.filter { !contentIDs.contains($0.key.contentID) }
+        let cancelledKeys = Array(inFlight.keys).filter { contentIDs.contains($0.contentID) }
+        for key in cancelledKeys { inFlight.removeValue(forKey: key)?.cancel() }
+        let removedRefreshes = pendingRefreshes.filter { contentIDs.contains($0.key.contentID) }
+        pendingRefreshes.removeAll { contentIDs.contains($0.key.contentID) }
+        for refresh in removedRefreshes { queuedRefreshKeys.remove(refresh.key) }
+        for key in cancelledKeys where activeRefreshKeys.remove(key) != nil { finishRefreshSlot() }
+        for id in contentIDs { try? fileManager.removeItem(at: contentDirectory(for: id)) }
+    }
+
     func removeAll() {
         memory.removeAll()
         inFlight.values.forEach { $0.cancel() }
         inFlight.removeAll()
         pendingRefreshes.removeAll()
         queuedRefreshKeys.removeAll()
-        activeRefreshCount = 0
+        activeRefreshCount = 0; activeRefreshKeys.removeAll()
         try? fileManager.removeItem(at: directory)
     }
 
@@ -253,12 +273,14 @@ actor SubtitleRenditionCache {
         subtitle: SubtitleSource,
         loader: @escaping @Sendable () async throws -> [SubtitleCue]
     ) {
-        activeRefreshCount += 1
+        activeRefreshCount += 1; activeRefreshKeys.insert(key)
         SubtitleDiagnostics.logger.info(
             "SUBTITLE PERF cache REFRESH key=\(key.subtitleKey, privacy: .public)"
         )
         let task = Task<HLSSubtitleRendition, Error> {
-            HLSSubtitleRendition(subtitle: subtitle, cues: try await loader())
+            let cues = try await loader()
+            try Task.checkCancellation()
+            return HLSSubtitleRendition(subtitle: subtitle, cues: cues)
         }
         inFlight[key] = task
         Task { [weak self] in
@@ -275,13 +297,13 @@ actor SubtitleRenditionCache {
         guard inFlight[key] != nil else { return }
         inFlight[key] = nil
         store(rendition: rendition, contentID: key.contentID)
-        finishRefreshSlot()
+        activeRefreshKeys.remove(key); finishRefreshSlot()
     }
 
     private func finishRefresh(key: StableKey) {
         guard inFlight[key] != nil else { return }
         inFlight[key] = nil
-        finishRefreshSlot()
+        activeRefreshKeys.remove(key); finishRefreshSlot()
     }
 
     private func finishRefreshSlot() {

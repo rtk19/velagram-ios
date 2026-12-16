@@ -110,6 +110,7 @@ struct DownloadsView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 8) {
+                if let status = downloads.backgroundStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
                 Picker("Show", selection: $scope) {
                     ForEach(["All", "Downloaded", "Cached", "Partial"], id: \.self) { Text($0).tag($0) }
                 }.pickerStyle(.segmented).padding(.bottom, 8)

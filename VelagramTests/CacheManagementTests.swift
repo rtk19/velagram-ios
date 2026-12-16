@@ -99,6 +99,25 @@ struct CacheManagementTests {
         let reader = try usage.reader(); reader.release()
         let next = try usage.eviction(); next.release()
     }
+    @Test func deletingAnotherVideoIsAllowedEvenInTheSameChat() throws {
+        let usage = CacheUsage()
+        let reader = try usage.reader(resources: CacheUsage.resources(fileID: 1, chatID: -100))
+        defer { reader.release() }
+        let other = try usage.eviction(resources: CacheUsage.resources(fileID: 2, chatID: -100))
+        defer { other.release() }
+        #expect(throws: CacheManagementError.self) { try usage.eviction(resources: CacheUsage.resources(fileID: 1)) }
+        #expect(throws: CacheManagementError.self) { try usage.reader(resources: CacheUsage.resources(fileID: 2)) }
+    }
+    @Test func bulkCleanupProtectsActiveDownloadChatsAndKeepsDownloading() async throws {
+        let fixture = CacheFixture(); defer { fixture.cleanup() }
+        let lease = try fixture.usage.reader(resources: CacheUsage.resources(fileID: 1, chatID: -100))
+        defer { lease.release() }
+        let transport = TelegramFixtureTransport { query in query.type == "getStorageStatistics" ? cacheStatistics() : .request("storageStatistics") }
+        try await fixture.manager().clear(.videos, transport: transport)
+        let query = try #require(await transport.calls().first { $0.type == "optimizeStorage" })
+        #expect(query["exclude_chat_ids"].array.map(\.int64) == [-100])
+        let another = try fixture.usage.reader(resources: CacheUsage.resources(fileID: 2)); another.release()
+    }
     @Test func overviewUsesAllocatedSpaceForSparseVideosAndKeepsDownloadsSeparate() async throws {
         let fixture = CacheFixture(); defer { fixture.cleanup() }
         let video = try fixture.write("Caches/VelagramTelegram/temp/sparse")
@@ -259,18 +278,83 @@ struct OfflineLibraryTests {
 }
 
 struct DownloadCoordinationTests {
-    @MainActor @Test func playbackDoesNotReplaceAnOfflineTransferWithARange() async throws {
+    @MainActor @Test func partialDownloadsReappearWithoutSearchingAfterRestart() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "PartialState-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appending(path: "half.mkv"); try Data(repeating: 0x31, count: 4096).write(to: path)
+        let media = TelegramMedia(chatID: -17, messageID: 17, fileID: 17, name: "Partial.Show.S01E01.mkv", caption: "", date: .now, size: 8192, duration: 100, mimeType: "video/x-matroska", thumbnailFileID: nil, kind: .video, remoteURL: nil)
+        let show = MediaItem(id: "partial", providerID: "tmdb", kind: .series, title: "Partial Show")
+        let request = PlaybackRequest(media: show, episode: .manual(show: show, season: 1, episode: 1))
+        let store = TelegramStore(transport: TelegramFixtureTransport())
+        store.files[17] = TelegramFile(.request("file", ["id": .integer(17), "size": .integer(8192), "local": .object(["path": .string(path.path), "downloaded_size": .integer(4096), "is_downloading_active": .bool(true)])]))
+        let downloads = TelegramDownloads(directory: root)
+        downloads.track(media, request: request, store: store); downloads.flushPartialState()
+        let restored = TelegramDownloads(directory: root)
+        let emptyStore = TelegramStore(transport: TelegramFixtureTransport())
+        #expect(restored.partialFiles[17]?.downloadedSize == 4096)
+        #expect(restored.partialFiles[17]?.downloading == false)
+        #expect(restored.knownTelegram(for: request, store: emptyStore).map(\.id) == [media.id])
+        #expect(restored.sources().contains { $0.media.id == media.id && $0.record == nil })
+        let bytes = restored.episodeStorageBytes([request], store: emptyStore)
+        #expect(bytes > 0)
+        restored.saved = [TelegramSavedDownload(media: media, filename: "", savedAt: .now, catalogMedia: show, catalogEpisode: request.episode, cachedPath: path.path)]
+        #expect(restored.episodeStorageBytes([request], store: emptyStore) == bytes, "A cached path referenced twice must count once")
+    }
+    @Test func watchedCleanupPreferencesPersistAndSupportTitleOverrides() {
+        let suite = "WatchedCleanup-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = WatchedCleanupPreferences(defaults: defaults)
+        let show = MediaItem(id: "one", providerID: "tmdb", kind: .series, title: "One", tmdbID: 11)
+        let other = MediaItem(id: "two", providerID: "tmdb", kind: .series, title: "Two", tmdbID: 22)
+        #expect(preferences.policy(for: show) == .ask)
+        preferences.set(.always, title: show)
+        #expect(WatchedCleanupPreferences(defaults: defaults).policy(for: show) == .always)
+        #expect(preferences.policy(for: other) == .ask)
+        preferences.set(.never)
+        #expect(preferences.policy(for: other) == .never)
+        #expect(preferences.policy(for: show) == .always)
+        preferences.set(.ask, title: show); #expect(preferences.policy(for: show) == .ask)
+    }
+    @Test func stallsRecoverWithBackoffButNormalProgressDoesNotRestart() {
+        var stall = TelegramDownloadStall()
+        func recover(received: Int64, now: TimeInterval) -> Bool { stall.shouldRecover(received: received, now: now) }
+        #expect(!recover(received: 100, now: 0))
+        #expect(!recover(received: 100, now: 19))
+        #expect(recover(received: 100, now: 20))
+        #expect(!recover(received: 100, now: 40))
+        #expect(recover(received: 100, now: 60))
+        #expect(!recover(received: 101, now: 61))
+        #expect(!recover(received: 102, now: 100))
+    }
+
+    @MainActor @Test func closingBeforeRangeRegistrationStillCancelsTransfer() async {
+        let downloads = TelegramDownloads()
+        let transport = TelegramFixtureTransport()
+        let owner = TelegramPlaybackDownloadOwner()
+        await downloads.endPlayback(transport: transport, fileID: 123, owner: owner)
+        let calls = await transport.calls()
+        #expect(owner.isClosed)
+        #expect(calls.last?.type == "cancelDownloadFile")
+        #expect(calls.last?["only_if_pending"].bool == false)
+        #expect(!calls.contains { $0.type == "deleteFile" })
+    }
+
+    @MainActor @Test func playbackSeekPrioritizesMissingBytesWithoutLimitingOfflineDownload() async throws {
         let downloads = TelegramDownloads()
         let transport = TelegramFixtureTransport()
         let media = TelegramMedia(chatID: 1, messageID: 123, fileID: 123, name: "test.mp4", caption: "", date: .now, size: 100, duration: 10, mimeType: "video/mp4", thumbnailFileID: nil, kind: .video, remoteURL: nil)
         downloads.active[123] = media
-        try await downloads.requestPlaybackRange(transport: transport, fileID: 123, offset: 50, limit: 10, priority: 32)
-        #expect(await transport.calls().isEmpty)
-        downloads.active[123] = nil
-        try await downloads.requestPlaybackRange(transport: transport, fileID: 123, offset: 50, limit: 10, priority: 32)
+        let owner = TelegramPlaybackDownloadOwner()
+        try await downloads.requestPlaybackRange(transport: transport, fileID: 123, offset: 50, limit: 10, priority: 32, owner: owner)
+        await downloads.endPlayback(transport: transport, fileID: 123, owner: owner)
         let calls = await transport.calls()
         #expect(calls.count == 1)
         #expect(calls.first?["offset"].int64 == 50)
+        #expect(calls.first?["priority"].int64 == 32)
+        #expect(calls.first?["limit"].int64 == 0)
+        #expect(!calls.contains { $0.type == "cancelDownloadFile" || $0.type == "deleteFile" })
     }
 
     @MainActor @Test func closingLastPlaybackOwnerCancelsTDLibWithoutDeletingCache() async throws {

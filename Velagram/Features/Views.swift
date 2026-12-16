@@ -589,6 +589,7 @@ struct HomeView: View {
     @State private var playback: PlaybackRequest?
     @State private var preparedPlayback: PreparedPlayback?
     @State private var isHeaderVisible = true
+    @State private var watchedCleanup = WatchedEpisodeCleanupFlow()
 
     init(onInitialLoadCompleted: @escaping () -> Void = {}) {
         self.onInitialLoadCompleted = onInitialLoadCompleted
@@ -656,6 +657,7 @@ struct HomeView: View {
             }
             .padding(.bottom)
         }
+        .modifier(WatchedEpisodeCleanupPresenter(flow: watchedCleanup))
         .coordinateSpace(name: HeroArtworkScrollEffect.homeCoordinateSpace)
         .background { VelagramScreenBackground() }
         .ignoresSafeArea(edges: .top)
@@ -750,6 +752,7 @@ struct HomeView: View {
         guard value.episode != nil else { return }
         let request = PlaybackRequest(media: value.media, episode: value.episode)
         library.markWatched(request: request)
+        watchedCleanup.offer([request])
         Task {
             if let next = await nextUnwatchedPlaybackRequest(
                 after: request,
@@ -1692,9 +1695,19 @@ private struct ContinueWatchingShelfView: View {
 private struct ContinueWatchingListView: View {
     @EnvironmentObject private var library: LibraryStore
     @State private var selectedDetails: ResolvedMediaItem?
+    @State private var searchText = ""
     let onResume: (WatchProgress) -> Void
     let onMarkAsWatched: (WatchProgress) -> Void
     let onRemoveFromContinueWatching: (WatchProgress) -> Void
+
+    private var filteredProgress: [WatchProgress] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return library.continueWatching }
+        return library.continueWatching.filter {
+            $0.displayTitle.localizedStandardContains(query)
+                || ($0.episode?.title?.localizedStandardContains(query) ?? false)
+        }
+    }
 
     var body: some View {
         Group {
@@ -1704,10 +1717,12 @@ private struct ContinueWatchingListView: View {
                     systemImage: "play.rectangle",
                     description: Text("Movies and episodes you start will appear here.")
                 )
+            } else if filteredProgress.isEmpty {
+                ContentUnavailableView.search(text: searchText)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(library.continueWatching) { value in
+                        ForEach(filteredProgress) { value in
                             ContinueWatchingRow(
                                 progress: value,
                                 onDetails: {
@@ -1725,12 +1740,18 @@ private struct ContinueWatchingListView: View {
                     .padding(.horizontal, 20)
                     .padding(.vertical, 8)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { VelagramScreenBackground() }
         .navigationTitle("Continue Watching")
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "Search Continue Watching"
+        )
         .navigationDestination(item: $selectedDetails) {
             DetailsView(item: $0.media, tmdbMetadata: $0.tmdbMetadata)
         }
@@ -2896,6 +2917,7 @@ struct DetailsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model: DetailsViewModel
     @State private var showsManualEpisode = false
+    @State private var watchedCleanup = WatchedEpisodeCleanupFlow()
     @State private var manualSeason = "1"
     @State private var manualEpisode = "1"
     @State private var selectedSeasonNumber: Int?
@@ -3046,6 +3068,8 @@ struct DetailsView: View {
         .animation(.easeInOut(duration: 0.2), value: episodeInfo?.id)
         .task {
             let initialItem = model.item
+            await environment.refreshContinueWatchingForNewEpisodes(for: initialItem)
+            guard !Task.isCancelled else { return }
             let preferredSeasonNumber = library.latestProgress(for: initialItem)?.episode?.seasonNumber
 
             // Resume the season selected by Continue Watching when it is already
@@ -3108,6 +3132,12 @@ struct DetailsView: View {
                 selectedSeasonNumber = model.orderedSeasons.first?.number
             }
         }
+        .task(id: library.latestProgress(for: model.item)?.episode?.seasonNumber) {
+            guard let number = library.latestProgress(for: model.item)?.episode?.seasonNumber,
+                  let season = model.item.seasons.first(where: { $0.number == number }) else { return }
+            selectedSeasonNumber = number
+            await model.loadEpisodes(season, environment: environment)
+        }
         .task(id: primaryPlaybackRequest) {
             guard let request = primaryPlaybackRequest else {
                 environment.playbackPreloader.updatePrediction(
@@ -3137,10 +3167,11 @@ struct DetailsView: View {
             }
         })) {
             if let playback {
-                TitleSourcesView(request: playback, nextRequest: nextRequest(after: playback.episode))
+                TitleSourcesView(request: playback, nextRequest: nextRequest(after: playback.episode), episodeRequests: model.episodes.values.flatMap { $0 }.map { PlaybackRequest(media: model.item, episode: $0) })
             }
         }
         .errorAlert($model.errorMessage)
+        .modifier(WatchedEpisodeCleanupPresenter(flow: watchedCleanup))
         .titleNavigationTransition(id: model.item.artworkIdentityKey)
     }
 
@@ -3393,6 +3424,18 @@ struct DetailsView: View {
                 )
             }
 
+            Divider()
+            Button {
+                markSeason(episode.seasonNumber, watched: true)
+            } label: {
+                Label("Mark Entire Season as Watched", systemImage: "checkmark.rectangle.stack.fill")
+            }
+            Button {
+                markSeason(episode.seasonNumber, watched: false)
+            } label: {
+                Label("Mark Entire Season as Unwatched", systemImage: "rectangle.stack")
+            }
+
             if hasPreviousEpisodes(before: episode) {
                 Button {
                     markPreviousEpisodesAsWatched(before: episode)
@@ -3413,17 +3456,15 @@ struct DetailsView: View {
     }
 
     private func nextRequest(after episode: MediaEpisode?) -> PlaybackRequest? {
-        guard let episode,
-              let season = model.item.seasons.first(where: { $0.number == episode.seasonNumber }),
-              let list = model.episodes[season.id],
-              let index = list.firstIndex(of: episode) else { return nil }
-        if list.indices.contains(index + 1) {
-            return PlaybackRequest(media: model.item, episode: list[index + 1])
-        }
-        guard let seasonIndex = model.item.seasons.firstIndex(of: season),
-              model.item.seasons.indices.contains(seasonIndex + 1),
-              let firstEpisode = model.episodes[model.item.seasons[seasonIndex + 1].id]?.first else { return nil }
-        return PlaybackRequest(media: model.item, episode: firstEpisode)
+        guard let episode, episode.seasonNumber > 0 else { return nil }
+        let next = model.episodes.values.joined()
+            .filter {
+                $0.seasonNumber > 0 &&
+                    ($0.seasonNumber, $0.number) > (episode.seasonNumber, episode.number) &&
+                    !library.isWatched($0, in: model.item)
+            }
+            .min { ($0.seasonNumber, $0.number) < ($1.seasonNumber, $1.number) }
+        return next.map { PlaybackRequest(media: model.item, episode: $0) }
     }
 
     private var primaryPlaybackRequest: PlaybackRequest? {
@@ -3441,8 +3482,7 @@ struct DetailsView: View {
             return PlaybackRequest(media: model.item, episode: episode)
         }
 
-        if let progress = library.latestProgress(for: model.item),
-           progress.episode?.isManuallyEntered == true {
+        if let progress = library.latestProgress(for: model.item) {
             return PlaybackRequest(media: model.item, episode: progress.episode)
         }
 
@@ -3459,6 +3499,7 @@ struct DetailsView: View {
         guard let progress = library.latestProgress(for: model.item) else { return "Play" }
         if model.item.kind == .movie { return progress.resumeLabel ?? "Play" }
         guard let episode = progress.episode else { return "Play" }
+        if progress.isNextUp { return "Continue · S\(episode.seasonNumber) E\(episode.number)" }
         return "S\(episode.seasonNumber) E\(episode.number) · \(progress.positionLabel)"
     }
 
@@ -3467,9 +3508,9 @@ struct DetailsView: View {
            let season = model.item.seasons.first(where: { $0.number == episode.seasonNumber }),
            let episodes = model.episodes[season.id],
            episodes.last == episode,
-           let seasonIndex = model.item.seasons.firstIndex(of: season),
-           model.item.seasons.indices.contains(seasonIndex + 1) {
-            await model.loadEpisodes(model.item.seasons[seasonIndex + 1], environment: environment)
+           episode.seasonNumber > 0,
+           let nextSeason = model.item.seasons.filter({ $0.number > season.number }).min(by: { $0.number < $1.number }) {
+            await model.loadEpisodes(nextSeason, environment: environment)
         }
         guard !Task.isCancelled else { return }
         environment.playbackPreloader.cancel(reason: "Choosing a source")
@@ -3486,6 +3527,7 @@ struct DetailsView: View {
             )
         } ?? false
         library.markWatched(request: request)
+        watchedCleanup.offer([request])
         guard shouldAdvanceContinueWatching else { return }
         Task {
             if let next = await nextUnwatchedPlaybackRequest(
@@ -3498,8 +3540,34 @@ struct DetailsView: View {
         }
     }
 
+    private func markSeason(_ seasonNumber: Int, watched: Bool) {
+        Task {
+            guard let season = model.item.seasons.first(where: { $0.number == seasonNumber }) else { return }
+            if model.episodes[season.id] == nil {
+                await model.loadEpisodes(season, environment: environment)
+            }
+            guard !Task.isCancelled, let episodes = model.episodes[season.id], !episodes.isEmpty else { return }
+            let requests = episodes.map { PlaybackRequest(media: model.item, episode: $0) }
+            if watched {
+                let current = library.latestProgress(for: model.item)
+                library.markWatched(requests: requests)
+                watchedCleanup.offer(requests)
+                if current?.episode?.seasonNumber == seasonNumber,
+                   let last = episodes.max(by: { $0.number < $1.number }),
+                   let next = await nextUnwatchedPlaybackRequest(
+                       after: PlaybackRequest(media: model.item, episode: last),
+                       environment: environment, library: library
+                   ) {
+                    library.promoteToContinueWatching(next)
+                }
+            } else {
+                library.markUnwatched(requests: requests)
+            }
+        }
+    }
+
     private func hasPreviousEpisodes(before episode: MediaEpisode) -> Bool {
-        model.item.seasons.contains { $0.number < episode.seasonNumber }
+        model.item.seasons.contains { $0.number > 0 && $0.number < episode.seasonNumber }
             || model.episodes.values.joined().contains {
                 $0.seasonNumber == episode.seasonNumber && $0.number < episode.number
             }
@@ -3507,7 +3575,9 @@ struct DetailsView: View {
 
     private func markPreviousEpisodesAsWatched(before episode: MediaEpisode) {
         Task {
-            let relevantSeasons = model.item.seasons.filter { $0.number <= episode.seasonNumber }
+            let relevantSeasons = model.item.seasons.filter {
+                $0.number == episode.seasonNumber || ($0.number > 0 && $0.number < episode.seasonNumber)
+            }
             for season in relevantSeasons where model.episodes[season.id] == nil {
                 await model.loadEpisodes(season, environment: environment)
             }
@@ -3527,6 +3597,7 @@ struct DetailsView: View {
                 },
                 selectedRequest: PlaybackRequest(media: model.item, episode: episode)
             )
+            watchedCleanup.offer(previousEpisodes.map { PlaybackRequest(media: model.item, episode: $0) })
         }
     }
 }
@@ -3777,7 +3848,6 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageTitleHeader(title: "Settings")
 
             Form {
                 Section("IPTV") {
@@ -3803,6 +3873,7 @@ struct SettingsView: View {
 
                 Section("Player") {
                     DoubleTapSkipSettings()
+                    AutoIntroSkipSettings()
                     Toggle("Automatically play next episode", isOn: $autoNext)
                     Picker("Predictive preloading", selection: $playbackPreloadPolicyRawValue) {
                         ForEach(PlaybackPreloadPolicy.allCases) { policy in
@@ -4005,8 +4076,10 @@ struct SettingsView: View {
         }
         .tint(environment.theme.accent)
         .background { VelagramScreenBackground() }
-        .ignoresSafeArea(edges: .top)
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(false)
+        .toolbar(.visible, for: .navigationBar)
         .sheet(item: $updateCheckResult) { result in
             UpdateCheckSheet(result: result)
                 .presentationDetents([.medium, .large])
@@ -4092,11 +4165,13 @@ struct SettingsView: View {
     }
 
     private func prepareExport() {
-        do {
-            exportDocument = UserDataJSONDocument(data: try environment.library.exportUserData())
-            isExportingUserData = true
-        } catch {
-            backupNotice = UserDataBackupNotice(title: "Export failed", message: error.localizedDescription)
+        Task {
+            do {
+                exportDocument = UserDataJSONDocument(data: try await environment.library.exportUserData())
+                isExportingUserData = true
+            } catch {
+                backupNotice = UserDataBackupNotice(title: "Export failed", message: error.localizedDescription)
+            }
         }
     }
 
@@ -4115,17 +4190,17 @@ struct SettingsView: View {
 
     private func restore(_ pending: PendingUserDataImport) {
         pendingImport = nil
-        do {
-            try environment.library.importUserData(pending.data)
-            Task {
+        Task {
+            do {
+                try await environment.library.importUserData(pending.data)
                 await environment.reloadAfterUserDataImport()
                 backupNotice = UserDataBackupNotice(
                     title: "Backup imported",
                     message: "All progress, history, watchlist entries, playback speeds, and settings were restored."
                 )
+            } catch {
+                backupNotice = UserDataBackupNotice(title: "Import failed", message: error.localizedDescription)
             }
-        } catch {
-            backupNotice = UserDataBackupNotice(title: "Import failed", message: error.localizedDescription)
         }
     }
 
@@ -4456,28 +4531,17 @@ func nextUnwatchedPlaybackRequest(
         let show = request.media.seasons.isEmpty
             ? try await environment.tmdbDetails(for: request.media)
             : request.media
-        guard let startingSeasonIndex = show.seasons.firstIndex(where: {
-            $0.number == currentEpisode.seasonNumber
-        }) else { return nil }
-
-        for seasonIndex in startingSeasonIndex..<show.seasons.count {
-            let season = show.seasons[seasonIndex]
+        guard currentEpisode.seasonNumber > 0 else { return nil }
+        let seasons = show.seasons
+            .filter { $0.number > 0 && $0.number >= currentEpisode.seasonNumber }
+            .sorted { $0.number < $1.number }
+        for season in seasons {
             let episodes = try await environment.tmdbEpisodes(for: season, show: show)
-            let candidates: ArraySlice<MediaEpisode>
-
-            if seasonIndex == startingSeasonIndex {
-                guard let currentIndex = episodes.firstIndex(where: {
-                    $0.id == currentEpisode.id || (
-                        $0.seasonNumber == currentEpisode.seasonNumber &&
-                            $0.number == currentEpisode.number
-                    )
-                }) else { return nil }
-                candidates = episodes.dropFirst(currentIndex + 1)
-            } else {
-                candidates = episodes[...]
-            }
-
-            if let episode = candidates.first(where: { !library.isWatched($0, in: show) }) {
+            if let episode = episodes.sorted(by: { $0.number < $1.number }).first(where: {
+                $0.seasonNumber > 0 &&
+                    ($0.seasonNumber, $0.number) > (currentEpisode.seasonNumber, currentEpisode.number) &&
+                    !library.isWatched($0, in: show)
+            }) {
                 return PlaybackRequest(media: show, episode: episode)
             }
         }
@@ -5419,9 +5483,11 @@ private struct PendingEpisodeLoad: Equatable {
 }
 
 struct PlayerScreen: View {
+    @Environment(\.advanceScanner) private var advanceScanner
     @State private var nextSourcesRequest: PlaybackRequest?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var environment: AppEnvironment
     @EnvironmentObject private var library: LibraryStore
     @AppStorage("player.autoNext") private var autoNext = true
@@ -5461,6 +5527,7 @@ struct PlayerScreen: View {
         String?
     @State private var subtitleStudioContext: SubtitleStudioContext?
     @State private var castingWeb = false
+    @State private var actionVisibility = PlaybackActionVisibility()
     @State private var playerControlsVisible = false
     @State private var sourceSwitchStatus: SourceSwitchStatus?
     @State private var sourceSwitchTask: Task<Void, Never>?
@@ -5703,7 +5770,8 @@ struct PlayerScreen: View {
                 saveProgress(markNearEndFinished: true)
                 dismiss()
             },
-            onControlsVisibilityChange: { playerControlsVisible = $0 }
+            onControlsVisibilityChange: { playerControlsVisible = $0 },
+            onManualVideoTap: { actionVisibility.manualTap(controlsWereVisible: $0) }
         )
         .overlay(alignment: .topTrailing) {
             if let source = model.source {
@@ -5771,7 +5839,7 @@ struct PlayerScreen: View {
         .overlay(
             alignment: .bottomTrailing
         ) {
-            if playerControlsVisible, pendingEpisodeLoad == nil,
+            if pendingEpisodeLoad == nil,
                let segment = activeSkipSegment
             {
                 skipButton(
@@ -5785,24 +5853,18 @@ struct PlayerScreen: View {
                     .bottom,
                     136
                 )
-                .transition(
-                    .move(edge: .trailing)
-                        .combined(
-                            with: .opacity
-                        )
-                )
+                .modifier(PlayerOverlayEntrance())
                 .zIndex(90)
-            } else if playerControlsVisible, nextRequest != nil, PlaybackCompletionPolicy.shouldOfferNextEpisode(position: session.position, duration: session.duration) {
-                PlaybackEpisodeActionButton(title: "Next Episode") { completeCurrentPlayback(autoPlayNext: true) }.padding(.trailing, 28).padding(.bottom, 136)
+                .modifier(PlayerPromptVisibility(visible: !actionVisibility.hidden))
+            } else if pendingEpisodeLoad == nil, nextRequest != nil, PlaybackCompletionPolicy.shouldOfferNextEpisode(position: session.position, duration: session.duration) {
+                PlaybackEpisodeActionButton(title: "Delete & Next Episode") { completeCurrentPlayback(autoPlayNext: true) }.padding(.trailing, 28).padding(.bottom, 136)
                     .accessibilityIdentifier("player.nextEpisode")
+                    .modifier(PlayerPromptVisibility(visible: !actionVisibility.hidden))
             }
         }
+        .onChange(of: activeEpisodeActionID) { _, _ in actionVisibility.newAction() }
         .animation(
-            .easeInOut(
-                duration: 0.22
-            ),
-            value:
-                activeSkipSegment?.id
+            PlayerOverlayMotion.animation(reduceMotion: reduceMotion), value: activeEpisodeActionID
         )
         .animation(
             .easeInOut(duration: 0.22),
@@ -6006,7 +6068,8 @@ struct PlayerScreen: View {
         for segment:
             PlaybackSkipSegment
     ) -> some View {
-        PlaybackEpisodeActionButton(title: skipButtonTitle(for: segment)) {
+        PlaybackEpisodeActionButton(title: skipButtonTitle(for: segment), segment: segment,
+                                  position: { session.position }, isPlaybackActive: { session.player.rate > 0 && !session.isBuffering }) {
             handleSkip(segment)
         }
     }
@@ -6027,7 +6090,7 @@ struct PlayerScreen: View {
         case .outro:
             if let nextRequest,
                !library.isWatched(nextRequest) {
-                return "Next Episode"
+                return "Delete & Next Episode"
             }
 
             return "Skip Credits"
@@ -6232,6 +6295,11 @@ struct PlayerScreen: View {
         }
     }
 
+    private var activeEpisodeActionID: String? {
+        if let segment = activeSkipSegment { return segment.id }
+        return nextRequest != nil && PlaybackCompletionPolicy.shouldOfferNextEpisode(position: session.position, duration: session.duration) ? "nextEpisode" : nil
+    }
+
     private var activeSkipSegment:
         PlaybackSkipSegment?
     {
@@ -6364,7 +6432,13 @@ struct PlayerScreen: View {
         model.cancel()
         session.stop()
         session.player.replaceCurrentItem(with: nil)
-        nextSourcesRequest = request
+        Task {
+            do {
+                try await TelegramDownloads.shared.deleteEpisode(model.request, store: TelegramStore.shared)
+                if let advanceScanner { advanceScanner(request); dismiss() }
+                else { nextSourcesRequest = request }
+            } catch { model.errorMessage = error.localizedDescription }
+        }
     }
 
     private func finishPendingEpisodeLoadIfReady() {

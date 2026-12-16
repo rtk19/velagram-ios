@@ -53,7 +53,7 @@ final class VelagramUITests: XCTestCase {
         let reopened = XCTAttachment(screenshot: app.screenshot()); reopened.name = "Real IPTV reopened at saved scrub position"; reopened.lifetime = .keepAlways; add(reopened)
     }
     @MainActor func testLiveSearchOpensChannelAndCatchupProgram() throws {
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "TelegramNativePlayback", withExtension: "mp4"))
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
         let app = XCUIApplication()
         app.launchEnvironment["VELAGRAM_IPTV_CATEGORY_FIXTURE"] = "1"
         app.launchEnvironment["VELAGRAM_IPTV_PLAYER_FIXTURE"] = "1"
@@ -148,7 +148,7 @@ final class VelagramUITests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Live category navigation"; shot.lifetime = .keepAlways; add(shot)
     }
     @MainActor func testLiveInfoTracksNativeControls() throws {
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "TelegramNativePlayback", withExtension: "mp4"))
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
         let app = XCUIApplication()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_FIXTURE"] = try Data(contentsOf: url).base64EncodedString()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_DIRECT"] = "1"
@@ -302,6 +302,179 @@ final class VelagramUITests: XCTestCase {
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Cache management"; screenshot.lifetime = .keepAlways; add(screenshot)
     }
 
+    @MainActor func testEveryMoreDestinationSupportsBackButtonAndEdgeSwipe() {
+        let app = XCUIApplication(); app.launch()
+        let more = app.tabBars.buttons["More"]
+        XCTAssertTrue(more.waitForExistence(timeout: 30)); more.tap()
+        let pages = ["Telegram account & files", "Radio & music", "Jellyfin & Emby", "Files & direct streams", "Program guide",
+                     "Favorite channels", "IPTV movies & episodes", "Playlists & Xtream", "Live TV profiles", "Stream add-on", "Settings & backup"]
+        func open(_ name: String) {
+            let row = app.staticTexts[name]
+            for _ in 0..<6 where !row.isHittable { app.swipeUp() }
+            XCTAssertTrue(row.isHittable, "More link must be reachable: " + name)
+            row.tap()
+        }
+        for name in pages {
+            open(name)
+            // iOS 26's glass back control is not consistently exposed as a
+            // hittable navigationBars.buttons descendant. Exercise its real
+            // leading tap target, then require an actual pop to the More root.
+            let bar = app.navigationBars.firstMatch
+            XCTAssertTrue(bar.waitForExistence(timeout: 5))
+            // Searchable pages include the search row in the bar's AX frame;
+            // its midpoint activates search rather than pressing Back.
+            // Portrait iPhone 17 Pro test destination: the native leading
+            // control is above the searchable navigation bar's AX frame.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.096)).tap()
+            guard app.navigationBars["More"].waitForExistence(timeout: 5) else {
+                XCTFail("Back did not return from " + name); return
+            }
+            open(name)
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)))
+            guard app.navigationBars["More"].waitForExistence(timeout: 5) else {
+                XCTFail("Edge swipe did not return to More: " + name); return
+            }
+        }
+    }
+
+    @MainActor func testPlayerHUDSafeAreaAndPortraitUnlock() throws {
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
+        let app = XCUIApplication()
+        app.launchEnvironment["VELAGRAM_UI_PERSIST_TRANSIENT_HUD"] = "1"
+        app.launchEnvironment["VELAGRAM_PLAYER_TEST_FIXTURE"] = try Data(contentsOf: url).base64EncodedString()
+        app.launch() // The fixture's default .mkv name selects the compatibility player.
+        let lock = app.buttons["Lock controls"]
+        if !lock.waitForExistence(timeout: 10) { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap() }
+        XCTAssertTrue(lock.waitForExistence(timeout: 5)); lock.tap()
+        let unlock = app.buttons["player.unlock"]
+        if !unlock.waitForExistence(timeout: 1) { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap() }
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(unlock.frame.minY, 62, "Unlock must sit below the portrait status bar.")
+        unlock.tap()
+        // Black-bar drags use the same video-height sensitivity as drags over the image.
+        func portraitDrag(from y: CGFloat, to end: CGFloat) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: y))
+                .press(forDuration: 0.03, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: end)))
+        }
+        portraitDrag(from: 0.78, to: 0.70)
+        XCTAssertTrue(app.descendants(matching: .any)["player.levelIndicator"].firstMatch.waitForExistence(timeout: 2))
+        portraitDrag(from: 0.44, to: 0.40)
+        XCTAssertTrue(app.descendants(matching: .any)["player.levelIndicator"].firstMatch.waitForExistence(timeout: 2))
+        for orientation in [UIDeviceOrientation.landscapeLeft, .landscapeRight] {
+            XCUIDevice.shared.orientation = orientation
+            Thread.sleep(forTimeInterval: 1) // Width is unchanged when flipping between landscape sides.
+            let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.frame.width > app.frame.height }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
+            var margins: [CGFloat] = []
+            for x in [0.2, 0.8] {
+                app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.65))
+                    .press(forDuration: 0.04, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.3)))
+                let hud = app.descendants(matching: .any)["player.levelIndicator"].firstMatch
+                XCTAssertTrue(hud.waitForExistence(timeout: 2), "Missing HUD at x=\(x) orientation=\(orientation.rawValue)")
+                margins.append(x < 0.5 ? hud.frame.minX : app.frame.width - hud.frame.maxX)
+            }
+            XCTAssertGreaterThanOrEqual(margins.max() ?? 0, 59, "The HUD on the camera-island side must respect its inset.")
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); shot.name = "HUD safe area · \(orientation.rawValue)"; shot.lifetime = .keepAlways; add(shot)
+        }
+    }
+
+    @MainActor func testNativePortraitLevelGestureAlsoWorksOutsideVideo() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
+        let app = XCUIApplication()
+        app.launchEnvironment["VELAGRAM_PLAYER_TEST_CONTAINER"] = "mp4"
+        app.launchEnvironment["VELAGRAM_UI_PERSIST_TRANSIENT_HUD"] = "1"
+        app.launchEnvironment["VELAGRAM_PLAYER_TEST_FIXTURE"] = try Data(contentsOf: url).base64EncodedString()
+        app.launch()
+        XCTAssertTrue(app.buttons["Playback settings"].waitForExistence(timeout: 10))
+        func drag(_ start: CGFloat, _ end: CGFloat) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: start))
+                .press(forDuration: 0.03, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: end)))
+        }
+        drag(0.78, 0.70)
+        XCTAssertTrue(app.descendants(matching: .any)["player.levelIndicator"].firstMatch.waitForExistence(timeout: 2))
+        drag(0.44, 0.40)
+        XCTAssertTrue(app.descendants(matching: .any)["player.levelIndicator"].firstMatch.waitForExistence(timeout: 2))
+    }
+
+    @MainActor func testMarkWatchedOffersCleanupAndTitlePolicyCanBeChanged() {
+        let app = XCUIApplication()
+        app.launchEnvironment["VELAGRAM_WATCHED_CLEANUP_FIXTURE"] = "1"
+        app.launch()
+        app.buttons["Mark as Watched"].tap()
+        for title in ["Yes", "Always yes", "Always yes for this title", "No", "Never"] {
+            XCTAssertTrue(app.buttons[title].waitForExistence(timeout: 5))
+        }
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Delete episode files (")).firstMatch.exists)
+        app.buttons["No"].tap()
+        XCTAssertTrue(app.staticTexts["Files present"].exists)
+        XCTAssertTrue(app.staticTexts["Watched"].exists)
+        app.buttons["Mark as Watched"].tap()
+        app.buttons["Always yes for this title"].tap()
+        XCTAssertTrue(app.staticTexts["Files removed"].waitForExistence(timeout: 5))
+        app.buttons["Cleanup settings"].tap()
+        let policy = app.descendants(matching: .any)["settings.watchedCleanup"].firstMatch
+        for _ in 0..<5 where !policy.exists { app.swipeUp() }
+        XCTAssertTrue(policy.waitForExistence(timeout: 5))
+        for _ in 0..<3 where !app.staticTexts["Cleanup Fixture"].exists && !app.buttons["Cleanup Fixture"].exists { app.swipeUp() }
+        XCTAssertTrue(app.staticTexts["Cleanup Fixture"].exists || app.buttons["Cleanup Fixture"].exists)
+    }
+
+    @MainActor func testScannerEpisodeSwipeRetainsResults() {
+        let app = XCUIApplication()
+        app.launchEnvironment["VELAGRAM_SCANNER_EPISODE_FIXTURE"] = "1"
+        app.launch()
+        let title = app.staticTexts["Scanner.Fixture.S01E02.mkv"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        app.buttons["scanner.pause"].tap()
+        XCTAssertTrue(app.staticTexts["Scan paused"].waitForExistence(timeout: 3))
+        func swipe(_ forward: Bool) {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: forward ? 0.8 : 0.2, dy: 0.55))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: forward ? 0.2 : 0.8, dy: 0.55))
+            start.press(forDuration: 0.03, thenDragTo: end)
+        }
+        swipe(true)
+        XCTAssertTrue(app.staticTexts["Scanner.Fixture.S01E03.mkv"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["scanner.nextEpisode"].isEnabled)
+        swipe(false)
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Scan paused"].exists)
+        app.buttons["scanner.pause"].tap()
+        XCTAssertTrue(app.buttons["Resume scanner"].waitForNonExistence(timeout: 3))
+        // The same cached release is already visible after paging back.
+        app.buttons["scanner.previousEpisode"].tap()
+        XCTAssertTrue(app.staticTexts["Scanner.Fixture.S01E01.mkv"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["scanner.previousEpisode"].isEnabled)
+    }
+
+    @MainActor func testDownloadLiveActivityLayoutAndLifecycle() {
+        let app = XCUIApplication()
+        app.launchEnvironment["VELAGRAM_DOWNLOAD_ACTIVITY_PREVIEW"] = "1"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["אדון המסתורין"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Season 1 · Episode 4"].exists)
+        XCTAssertTrue(app.staticTexts["Dune: Part Two"].exists)
+        XCTAssertTrue(app.staticTexts["3 downloads"].exists)
+        let card = app.descendants(matching: .any)["activity.preview.card"].firstMatch
+        XCTAssertLessThanOrEqual(card.frame.height, 160)
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Download Live Activity · multiple titles"; shot.lifetime = .keepAlways; add(shot)
+        app.buttons["Start Live Activity"].tap()
+        XCTAssertTrue(app.staticTexts["Live Activity active"].waitForExistence(timeout: 5), app.staticTexts["activity.preview.status"].label)
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 1)
+        let island = XCTAttachment(screenshot: XCUIApplication(bundleIdentifier: "com.apple.springboard").screenshot())
+        island.name = "Download Live Activity · Dynamic Island"; island.lifetime = .keepAlways; add(island)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
+        Thread.sleep(forTimeInterval: 1) // Wait for the SpringBoard activation transition before tapping.
+        app.buttons["End Live Activity"].tap()
+        XCTAssertTrue(app.staticTexts["Ending Live Activity"].waitForExistence(timeout: 2) || app.staticTexts["Live Activity ended"].exists)
+        XCTAssertTrue(app.staticTexts["Live Activity ended"].waitForExistence(timeout: 20))
+    }
+
     @MainActor func testLiveAndMoreNavigation() {
         let app = XCUIApplication()
         app.launch()
@@ -309,7 +482,7 @@ final class VelagramUITests: XCTestCase {
         XCTAssertTrue(live.waitForExistence(timeout: 15))
         XCTAssertTrue(NSPredicate(format: "hittable == true").evaluate(with: live) || XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: live)], timeout: 15) == .completed)
         live.tap()
-        XCTAssertTrue(app.staticTexts["Live television"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Live TV"].waitForExistence(timeout: 10))
         let liveScreenshot = XCTAttachment(screenshot: app.screenshot())
         liveScreenshot.name = "Velagram Live TV"
         liveScreenshot.lifetime = .keepAlways
@@ -356,7 +529,7 @@ final class VelagramUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
     }
     @MainActor func testLiveSourcesMenuAndHorizontalSwipes() throws {
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "TelegramNativePlayback", withExtension: "mp4"))
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
         let app = XCUIApplication()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_FIXTURE"] = try Data(contentsOf: url).base64EncodedString()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_DIRECT"] = "1"
@@ -392,7 +565,7 @@ final class VelagramUITests: XCTestCase {
     }
 
     @MainActor func testLiveChannelSwipesAndFocusedEPG() throws {
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "TelegramNativePlayback", withExtension: "mp4"))
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
         let app = XCUIApplication()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_FIXTURE"] = try Data(contentsOf: url).base64EncodedString()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_DIRECT"] = "1"
@@ -428,7 +601,7 @@ final class VelagramUITests: XCTestCase {
     }
 
     @MainActor func testLivePlayerNativeCloseDismissesPresentation() throws {
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "TelegramNativePlayback", withExtension: "mp4"))
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
         let app = XCUIApplication()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_FIXTURE"] = try Data(contentsOf: url).base64EncodedString()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_DIRECT"] = "1"
@@ -440,21 +613,164 @@ final class VelagramUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Playback closed"].waitForExistence(timeout: 5))
     }
 
+    @MainActor func testPhysicalContinueWatchingLoadComparison() throws {
+        try physicalContinueWatchingLoad(title: "Guardians of the Galaxy Vol. 3")
+    }
+    @MainActor func testPhysicalFringeContinueWatchingLoad() throws {
+        try physicalContinueWatchingLoad(title: "Fringe")
+    }
+    @MainActor private func physicalContinueWatchingLoad(title: String) throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Physical iPhone verification")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-player.diagnosticsEnabled", "YES"]
+        app.launch()
+        XCTAssertTrue(app.tabBars.buttons["Home"].waitForExistence(timeout: 20), app.debugDescription)
+        app.tabBars.buttons["Home"].tap()
+        let all = app.buttons["Show All"].firstMatch
+        XCTAssertTrue(all.waitForExistence(timeout: 15), app.debugDescription)
+        all.tap()
+        let list = XCTAttachment(string: app.debugDescription)
+        list.name = "Actual Continue Watching titles"; list.lifetime = .keepAlways; add(list)
+        let matches = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title + ","))
+        XCTAssertTrue(matches.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        let movie = try XCTUnwrap(matches.allElementsBoundByIndex.last)
+        movie.tap()
+        let source = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@ AND (label BEGINSWITH %@ OR label BEGINSWITH %@)", ".mp4", "Downloaded", "Cached")).firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 30), app.debugDescription)
+        for _ in 0..<5 where !source.isHittable { app.swipeUp() }
+        let scanner = XCTAttachment(string: app.debugDescription)
+        scanner.name = "Actual Guardians scanner before playback"; scanner.lifetime = .keepAlways; add(scanner)
+        Thread.sleep(forTimeInterval: 25)
+        source.tap()
+        Thread.sleep(forTimeInterval: 30)
+        let playing = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        playing.name = "Actual Guardians playing"; playing.lifetime = .keepAlways; add(playing)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+        let controls = XCTAttachment(string: app.debugDescription)
+        controls.name = "Actual Guardians player controls"; controls.lifetime = .keepAlways; add(controls)
+        let close = app.buttons["Close Button"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: close.frame.midX, dy: close.frame.midY)).tap()
+        for _ in 0..<4 { app.swipeUp(); app.swipeDown() }
+        Thread.sleep(forTimeInterval: 10)
+        let closed = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        closed.name = "Actual \(title) scanner after closing and scrolling"; closed.lifetime = .keepAlways; add(closed)
+        #endif
+    }
+
+    @MainActor func testPhysicalScannerNativePiPRoundTrip() throws {
+        try physicalScannerPiPRoundTrip(title: "Guardians of the Galaxy Vol. 3")
+    }
+    @MainActor func testPhysicalFringeScannerPiPRoundTrip() throws {
+        try physicalScannerPiPRoundTrip(title: "Fringe")
+    }
+    @MainActor private func physicalScannerPiPRoundTrip(title: String) throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Physical iPhone verification")
+        #else
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchArguments = ["-player.diagnosticsEnabled", "YES"]
+        app.launch()
+        XCTAssertTrue(app.tabBars.buttons["Home"].waitForExistence(timeout: 20), app.debugDescription)
+        app.tabBars.buttons["Home"].tap()
+        let all = app.buttons["Show All"].firstMatch
+        XCTAssertTrue(all.waitForExistence(timeout: 15), app.debugDescription)
+        all.tap()
+        let movies = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title + ","))
+        XCTAssertTrue(movies.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        let movie = try XCTUnwrap(movies.allElementsBoundByIndex.last)
+        movie.tap()
+        let source = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@ AND (identifier BEGINSWITH %@ OR label BEGINSWITH %@ OR label BEGINSWITH %@)", ".mp4", "source.telegram.", "Downloaded", "Cached")).firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 90), app.debugDescription)
+        for _ in 0..<5 where !source.isHittable { app.swipeUp() }
+        let scanner = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        scanner.name = "Actual scanner source selection"; scanner.lifetime = .keepAlways; add(scanner)
+        source.tap()
+        let video = app.otherElements["Video"].firstMatch
+        XCTAssertTrue(video.waitForExistence(timeout: 30), app.debugDescription)
+        let opened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.staticTexts["Opening media…"])
+        XCTAssertEqual(XCTWaiter.wait(for: [opened], timeout: 40), .completed)
+        Thread.sleep(forTimeInterval: 3)
+        for cycle in 1...2 {
+            XCUIDevice.shared.press(.home)
+            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            let restore = springboard.buttons["Restore full screen"]
+            XCTAssertTrue(restore.waitForExistence(timeout: 10), springboard.debugDescription)
+            Thread.sleep(forTimeInterval: 4)
+            springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16)).tap()
+            XCTAssertTrue(restore.waitForExistence(timeout: 5))
+            restore.tap()
+            XCTAssertTrue(video.waitForExistence(timeout: 10), app.debugDescription)
+            for orientation in [UIDeviceOrientation.portrait, .landscapeLeft, .portrait] {
+                XCUIDevice.shared.orientation = orientation
+                Thread.sleep(forTimeInterval: 2)
+                let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                shot.name = "Actual scanner PiP cycle \(cycle) orientation \(orientation.rawValue)"
+                shot.lifetime = .keepAlways; add(shot)
+            }
+        }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+        let close = app.buttons["Close Button"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: close.frame.midX, dy: close.frame.midY)).tap()
+        for _ in 0..<3 { app.swipeUp(); app.swipeDown() }
+        #endif
+    }
+
+    @MainActor func testPhysicalApplePiPRoundTripAndRotation() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("Physical iPhone verification")
+        #else
+        XCUIDevice.shared.orientation = .portrait
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchEnvironment["VELAGRAM_RETRY_LAST_TELEGRAM"] = "1"
+        app.launchArguments = ["-player.defaultPlaybackRate", "2", "-player.diagnosticsEnabled", "YES"]
+        app.launch()
+        XCTAssertTrue(app.otherElements["Video"].firstMatch.waitForExistence(timeout: 30), app.debugDescription)
+        let ready = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        ready.name = "Physical Telegram playback before PiP"; ready.lifetime = .keepAlways; add(ready)
+        XCUIDevice.shared.press(.home)
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let restore = springboard.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@ OR label CONTAINS[c] %@", "Full Screen", "Restore", "Return to")).firstMatch
+        XCTAssertTrue(restore.waitForExistence(timeout: 10), springboard.debugDescription)
+        Thread.sleep(forTimeInterval: 4)
+        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16)).tap()
+        XCTAssertTrue(restore.waitForExistence(timeout: 5))
+        restore.tap()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        XCTAssertTrue(app.otherElements["Video"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        Thread.sleep(forTimeInterval: 2)
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            Thread.sleep(forTimeInterval: 1)
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "Physical native PiP return and rotation \(orientation.rawValue)"
+            shot.lifetime = .keepAlways; add(shot)
+        }
+        #endif
+    }
+
     @MainActor func testNativePlayerSettingsAutoHideAndReturnOnTap() throws {
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "TelegramNativePlayback", withExtension: "mp4"))
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NativeInteraction", withExtension: "mp4"))
         let app = XCUIApplication()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_FIXTURE"] = try Data(contentsOf: url).base64EncodedString()
         app.launchEnvironment["VELAGRAM_PLAYER_TEST_CONTAINER"] = "mp4"
         app.launch()
         let settings = app.buttons["player.settings"]
-        if !settings.isHittable { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap() }
-        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["player.playPause"].exists)
-        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == false"), object: settings)
+        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !settings.exists }, object: settings)
         XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed)
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
-        let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: settings)
-        XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42)).tap()
+        let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in settings.exists && settings.isHittable }, object: settings)
+        XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed, app.debugDescription)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Native player Vela settings control"; screenshot.lifetime = .keepAlways; add(screenshot)
         settings.tap()
@@ -475,6 +791,7 @@ final class VelagramUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 10), .completed)
         let video = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
         video.doubleTap()
+        if !playPause.exists { video.tap() }
         let paused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == 'Play'"), object: playPause)
         XCTAssertEqual(XCTWaiter.wait(for: [paused], timeout: 5), .completed)
         playPause.doubleTap()
@@ -484,6 +801,7 @@ final class VelagramUITests: XCTestCase {
         let pausedAgain = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == 'Play'"), object: playPause)
         XCTAssertEqual(XCTWaiter.wait(for: [pausedAgain], timeout: 5), .completed)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.35)).doubleTap()
+        if !app.sliders["player.timeline"].exists { video.tap() }
         let advanced = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value MATCHES %@", "0:(1[5-9]|2[0-9])"), object: app.sliders["player.timeline"])
         XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 5), .completed)
         app.buttons["player.settings"].tap()

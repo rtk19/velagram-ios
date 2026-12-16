@@ -19,6 +19,7 @@ struct PlaybackTransferSnapshot: Sendable {
 
 /// Structured numeric diagnostics only: no Telegram IDs, messages, names or URLs.
 final class PlaybackDiagnostics: @unchecked Sendable {
+    let recordingEnabled: Bool
     let id = UUID().uuidString
     let url: URL
     private let lock = NSLock()
@@ -27,12 +28,13 @@ final class PlaybackDiagnostics: @unchecked Sendable {
     private var samples: [(TimeInterval, Int64)] = []
     private var waiting: [UUID: Int64] = [:]
     private var written = 0
-    init(total: Int64 = 0, directory: URL? = nil) {
+    init(total: Int64 = 0, directory: URL? = nil, recordingEnabled: Bool = true) {
+        self.recordingEnabled = recordingEnabled
         let root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "Velagram/PlaybackDiagnostics")
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if recordingEnabled { try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
         url = root.appending(path: "playback-" + id + ".jsonl")
         state.total = total
-        if directory == nil {
+        if recordingEnabled, directory == nil {
             let old = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey])) ?? []
             for file in old.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).dropLast(7) { try? FileManager.default.removeItem(at: file) }
         }
@@ -65,6 +67,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
     func delivered(_ count: Int) { lock.withLock { state.delivered += Int64(count) } }
     func flush() { writes.sync {} }
     func event(_ event: String, _ values: [String: Double] = [:]) {
+        guard recordingEnabled else { return }
         let url = self.url; let id = self.id
         writes.async { [self] in
             guard written < 2_000_000 else { return }

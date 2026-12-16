@@ -112,14 +112,16 @@ struct TelegramMedia: Identifiable, Codable, Hashable, Sendable {
 
 enum TelegramClassification {
     static let episodePatterns = [
-        #"(?i)(?<![A-Za-z0-9])S[\s.,_:\-]*(\d{1,3})[\s.,_:\-]*E[\s.,_:\-]*(\d{1,4})(?!\d)"#,
+        #"(?i)(?<![A-Za-z0-9])S[\s\p{P}|\p{Cf}]*(\d{1,3})[\s\p{P}|\p{Cf}]*E[\s\p{P}|\p{Cf}]*(\d{1,4})(?!\d)"#,
         #"(?i)(?<![A-Za-z0-9])(\d{1,2})[ ._\-]*x[ ._\-]*(\d{1,4})(?!\d)"#,
-        #"ע(?:ונה)?[\s.,_:\-]*(\d{1,3})[\s.,_:\-]*פ(?:רק)?[\s.,_:\-]*(\d{1,4})(?!\d)"#,
-        #"(?i)season[\s.,_:\-]*(\d{1,3})[\s.,_:\-]*episode[\s.,_:\-]*(\d{1,4})(?!\d)"#
+        #"ע(?:ונה)?[\s\p{P}|\p{Cf}]*(\d{1,3})[\s\p{P}|\p{Cf}]*פ(?:רק)?[\s\p{P}|\p{Cf}]*(\d{1,4})(?!\d)"#,
+        #"(?i)season[\s\p{P}|\p{Cf}]*(\d{1,3})[\s\p{P}|\p{Cf}]*episode[\s\p{P}|\p{Cf}]*(\d{1,4})(?!\d)"#
     ]
+    private static let episodeExpressions = episodePatterns.compactMap { try? NSRegularExpression(pattern: $0) }
     static func episode(in text: String) -> TelegramEpisode? {
-        for pattern in episodePatterns {
-            guard let expression = try? NSRegularExpression(pattern: pattern), let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        let range = NSRange(text.startIndex..., in: text)
+        for expression in episodeExpressions {
+            guard let match = expression.firstMatch(in: text, range: range),
                   let s = Range(match.range(at: 1), in: text), let e = Range(match.range(at: 2), in: text), let season = Int(text[s]), let episode = Int(text[e]) else { continue }
             return TelegramEpisode(season: season, episode: episode)
         }

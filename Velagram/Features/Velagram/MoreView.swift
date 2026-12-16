@@ -16,19 +16,19 @@ struct MoreView: View {
                 }.padding(.vertical, 12)
             }.listRowBackground(VelagramTheme.surface)
             Section("Explore") {
-                NavigationLink { TelegramRootView() } label: { Label("Telegram account & files", systemImage: "paperplane.fill") }
-                NavigationLink { LiveView(radioOnly: true) } label: { Label("Radio & music", systemImage: "radio.fill") }
-                NavigationLink { MediaServersView() } label: { Label("Jellyfin & Emby", systemImage: "server.rack") }
-                NavigationLink { LocalMediaView() } label: { Label("Files & direct streams", systemImage: "folder.fill") }
-                NavigationLink { ProgramGuideView() } label: { Label("Program guide", systemImage: "calendar") }
+                NavigationLink { TelegramRootView().modifier(MorePageNavigation()) } label: { Label("Telegram account & files", systemImage: "paperplane.fill") }
+                NavigationLink { LiveView(radioOnly: true).modifier(MorePageNavigation()) } label: { Label("Radio & music", systemImage: "radio.fill") }
+                NavigationLink { MediaServersView().modifier(MorePageNavigation()) } label: { Label("Jellyfin & Emby", systemImage: "server.rack") }
+                NavigationLink { LocalMediaView().modifier(MorePageNavigation()) } label: { Label("Files & direct streams", systemImage: "folder.fill") }
+                NavigationLink { ProgramGuideView().modifier(MorePageNavigation()) } label: { Label("Program guide", systemImage: "calendar") }
             }.listRowBackground(VelagramTheme.surface)
             Section("Your space") {
-                NavigationLink { LiveFavoritesView() } label: { Label("Favorite channels", systemImage: "star.fill") }
-                NavigationLink { OnDemandLibraryView() } label: { Label("IPTV movies & episodes", systemImage: "film.stack") }
-                NavigationLink { PlaylistImportView() } label: { Label("Playlists & Xtream", systemImage: "list.bullet.rectangle") }
-                NavigationLink { ProfilesView() } label: { Label("Live TV profiles", systemImage: "person.2.fill") }
-                NavigationLink { AddonSettingsView() } label: { Label("Stream add-on", systemImage: "puzzlepiece.extension.fill") }
-                NavigationLink { SettingsView() } label: { Label("Settings & backup", systemImage: "gearshape.fill") }
+                NavigationLink { LiveFavoritesView().modifier(MorePageNavigation()) } label: { Label("Favorite channels", systemImage: "star.fill") }
+                NavigationLink { OnDemandLibraryView().modifier(MorePageNavigation()) } label: { Label("IPTV movies & episodes", systemImage: "film.stack") }
+                NavigationLink { PlaylistImportView().modifier(MorePageNavigation()) } label: { Label("Playlists & Xtream", systemImage: "list.bullet.rectangle") }
+                NavigationLink { ProfilesView().modifier(MorePageNavigation()) } label: { Label("Live TV profiles", systemImage: "person.2.fill") }
+                NavigationLink { AddonSettingsView().modifier(MorePageNavigation()) } label: { Label("Stream add-on", systemImage: "puzzlepiece.extension.fill") }
+                NavigationLink { SettingsView().modifier(MorePageNavigation()) } label: { Label("Settings & backup", systemImage: "gearshape.fill") }
             }.listRowBackground(VelagramTheme.surface)
             Section {
                 Text("Velagram for iPhone & iPad").font(.footnote).foregroundStyle(.secondary)
@@ -36,6 +36,16 @@ struct MoreView: View {
             }.listRowBackground(VelagramTheme.surface)
         }.scrollContentBackground(.hidden).background(environment.theme.backgroundGradient)
             .navigationTitle("More")
+            .toolbar(.visible, for: .navigationBar)
+    }
+}
+
+/// Keep native back buttons and edge-pop navigation on every More destination.
+private struct MorePageNavigation: ViewModifier {
+    func body(content: Content) -> some View {
+        content.navigationBarBackButtonHidden(false)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
     }
 }
 

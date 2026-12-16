@@ -24,6 +24,7 @@ struct CastPlaybackPayload {
     private var retainedServer: TelegramStreamServer?
     private var retainedRelay: CastHTTPRelay?
     private var progressTask: Task<Void, Never>?
+    private var progressClient: GCKRemoteMediaClient?
     var onProgress: ((Double, Double) -> Void)?
     func retain(_ server: TelegramStreamServer?) {
         if retainedServer !== server { retainedServer?.stop() }; retainedServer = server
@@ -77,7 +78,10 @@ struct CastPlaybackPayload {
     nonisolated func sessionManager(_ sessionManager: GCKSessionManager, didResume session: GCKCastSession) { Task { @MainActor [weak self] in self?.castIfConnected() } }
     nonisolated func sessionManager(_ sessionManager: GCKSessionManager, didEnd session: GCKCastSession, withError error: Error?) {
         Task { @MainActor [weak self] in
-            guard let self else { return }; self.active = false; self.progressTask?.cancel(); self.progressTask = nil
+            guard let self else { return }
+            let client = self.progressClient
+            self.onProgress?(client?.approximateStreamPosition() ?? 0, client?.mediaStatus?.mediaInformation?.streamDuration ?? 0)
+            self.active = false; self.progressTask?.cancel(); self.progressTask = nil; self.progressClient = nil
             self.retainedServer?.stop(); self.retainedServer = nil; self.retainedRelay?.stop(); self.retainedRelay = nil; self.onProgress = nil; self.cacheLease?.release(); self.cacheLease = nil; self.onEnded?()
         }
     }
@@ -85,12 +89,13 @@ struct CastPlaybackPayload {
         let id = request.requestID
         Task { @MainActor [weak self] in
             guard let self, self.loading?.requestID == id else { return }
+            self.progressClient = self.client
             self.active = true; self.onStarted?(); self.loading = nil; self.progressTask?.cancel()
             self.progressTask = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self, self.active, let client = self.client else { return }
                     self.onProgress?(client.approximateStreamPosition(), client.mediaStatus?.mediaInformation?.streamDuration ?? 0)
-                    try? await Task.sleep(for: .seconds(5))
+                    try? await Task.sleep(for: .seconds(15))
                 }
             }
         }
@@ -104,7 +109,7 @@ struct CastPlaybackPayload {
     func clear() {
         prepareTask?.cancel(); prepareTask = nil
         prepare = nil; onStarted = nil; onEnded = nil; onFailure = nil; loading?.cancel(); loading = nil
-        if !active { cacheLease?.release(); cacheLease = nil; retainedServer?.stop(); retainedServer = nil; retainedRelay?.stop(); retainedRelay = nil; progressTask?.cancel(); progressTask = nil; onProgress = nil }
+        if !active { progressClient = nil; cacheLease?.release(); cacheLease = nil; retainedServer?.stop(); retainedServer = nil; retainedRelay?.stop(); retainedRelay = nil; progressTask?.cancel(); progressTask = nil; onProgress = nil }
     }
 }
 

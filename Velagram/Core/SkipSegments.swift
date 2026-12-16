@@ -48,6 +48,42 @@ struct PlaybackSkipSegment:
     }
 }
 
+enum AutoIntroSkip: String, CaseIterable, Identifiable {
+    case off, immediate, threeSeconds, fiveSeconds
+    static let key = "player.autoIntroSkip"
+    var id: Self { self }
+    var title: String {
+        switch self { case .off: "Off"; case .immediate: "Immediately"; case .threeSeconds: "After 3 seconds"; case .fiveSeconds: "After 5 seconds" }
+    }
+    var delay: Double? {
+        switch self { case .off: nil; case .immediate: 0; case .threeSeconds: 3; case .fiveSeconds: 5 }
+    }
+}
+struct IntroSkipCountdown {
+    private(set) var progress: Double = 0
+    private(set) var fired = false
+    private var elapsed: Double = 0
+    private var lastTime: Double?
+    private var eligible: Bool?
+    private var wasPlaying = false
+    mutating func advance(segment: PlaybackSkipSegment, mode: AutoIntroSkip, position: Double, playing: Bool, uptime: Double) -> Bool {
+        guard !fired, segment.kind == .intro, segment.contains(position), let delay = mode.delay else { lastTime = nil; return false }
+        if eligible == nil { eligible = segment.end - segment.start >= delay && segment.end - position >= delay }
+        guard eligible == true else { return false }
+        defer { lastTime = uptime; wasPlaying = playing }
+        guard playing else { return false }
+        if let lastTime, wasPlaying { elapsed += max(0, uptime - lastTime) }
+        progress = delay == 0 ? 1 : min(1, elapsed / delay)
+        if progress >= 1 { fired = true; return true }
+        return false
+    }
+}
+struct PlaybackActionVisibility {
+    private(set) var hidden = false
+    mutating func manualTap(controlsWereVisible: Bool) { hidden = controlsWereVisible }
+    mutating func newAction() { hidden = false }
+}
+
 private struct PlaybackSkipCandidate:
     Sendable
 {

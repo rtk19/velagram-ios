@@ -159,12 +159,19 @@ struct TelegramLibraryView: View {
     @State private var localCategory: TelegramCategory = .all
     @State private var sort: TelegramSort = .newest
     @State private var query = ""
+    @State private var excludedText = ""
+    @State private var fileType = "All"
     @State private var topicID: Int64?
     @State private var selected: TelegramMedia?
     @State private var downloads = TelegramDownloads.shared
     private var activeCategory: TelegramCategory { chatID == nil ? category : localCategory }
     private var visible: [TelegramMedia] {
-        TelegramClassification.sorted(browser.media.filter { activeCategory == .all || store.category($0) == activeCategory }, by: sort)
+        TelegramClassification.sorted(browser.media.filter { media in
+            (activeCategory == .all || store.category(media) == activeCategory)
+                && SourceResultInfo(id: media.id, title: media.name, origin: store.chats[media.chatID]?.title ?? "Telegram",
+                                    metadata: TelegramCatalogMatching.metadata(media), date: media.date, additionalText: media.caption)
+                    .matches("", excluding: excludedText, fileType: fileType)
+        }, by: sort)
     }
     init(store: TelegramStore, chatID: Int64? = nil, category: TelegramCategory = .all) {
         self.store = store; self.chatID = chatID; self.category = category
@@ -197,6 +204,8 @@ struct TelegramLibraryView: View {
                 label: { Label("Sort", systemImage: "arrow.up.arrow.down") }.font(.subheadline)
             }.padding(.horizontal).padding(.vertical, 10)
             List {
+                SourceFiltersView(excluding: $excludedText, fileType: $fileType,
+                                  fileTypes: Array(Set(browser.media.compactMap { TelegramCatalogMatching.metadata($0).container })).sorted())
                 if activeCategory == .series {
                     ForEach(seriesGroups) { series in
                         NavigationLink {

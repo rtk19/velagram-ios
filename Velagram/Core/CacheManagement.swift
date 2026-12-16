@@ -4,35 +4,50 @@ import Foundation
 final class CacheUsage: @unchecked Sendable {
     static let shared = CacheUsage()
     private let lock = NSLock()
-    private var readers = 0
-    private var cleaning = false
+    private var readers: [UUID: Set<String>] = [:]
+    private var cleaners: [UUID: Set<String>] = [:]
+    static func resources(fileID: Int?, chatID: Int64 = 0, url: URL? = nil) -> Set<String> {
+        var values: Set<String> = []
+        if let fileID { values.insert("telegram:\(fileID)"); values.insert("chat:\(chatID)") }
+        if let url, url.isFileURL { values.insert("path:" + url.standardizedFileURL.path) }
+        return values
+    }
     final class Lease: @unchecked Sendable {
+        let protectedResources: Set<String>
         private let lock = NSLock()
         private var releaseBlock: (@Sendable () -> Void)?
-        init(_ release: @escaping @Sendable () -> Void) { releaseBlock = release }
+        init(protectedResources: Set<String> = [], _ release: @escaping @Sendable () -> Void) {
+            self.protectedResources = protectedResources; releaseBlock = release
+        }
         func release() { let block = lock.withLock { let value = releaseBlock; releaseBlock = nil; return value }; block?() }
         deinit { release() }
     }
-    func reader() throws -> Lease {
+    private func overlaps(_ lhs: Set<String>, _ rhs: Set<String>) -> Bool {
+        // Chat keys protect bulk TDLib cleanup, not individual file deletion.
+        let left = lhs.filter { !$0.hasPrefix("chat:") }, right = rhs.filter { !$0.hasPrefix("chat:") }
+        return lhs.isEmpty || rhs.isEmpty || !left.isDisjoint(with: right)
+    }
+    func reader(resources: Set<String> = []) throws -> Lease {
         try lock.withLock {
-            guard !cleaning else { throw CacheManagementError.cleaning }
-            readers += 1
-            return Lease { [self] in lock.withLock { readers -= 1 } }
+            guard !cleaners.values.contains(where: { overlaps($0, resources) }) else { throw CacheManagementError.cleaning }
+            let id = UUID(); readers[id] = resources
+            return Lease { [self] in _ = lock.withLock { readers.removeValue(forKey: id) } }
         }
     }
-    func waitForReader() async throws -> Lease {
+    func waitForReader(resources: Set<String> = []) async throws -> Lease {
         while true {
             try Task.checkCancellation()
-            if let lease = try? reader() { return lease }
+            if let lease = try? reader(resources: resources) { return lease }
             try await Task.sleep(for: .milliseconds(100))
         }
     }
-    func eviction() throws -> Lease {
+    func eviction(resources: Set<String> = [], preservingActive: Bool = false) throws -> Lease {
         try lock.withLock {
-            guard readers == 0 else { throw CacheManagementError.inUse }
-            guard !cleaning else { throw CacheManagementError.cleaning }
-            cleaning = true
-            return Lease { [self] in lock.withLock { cleaning = false } }
+            guard !readers.values.contains(where: { (preservingActive && resources.isEmpty) ? $0.isEmpty : overlaps($0, resources) }) else { throw CacheManagementError.inUse }
+            guard !cleaners.values.contains(where: { overlaps($0, resources) }) else { throw CacheManagementError.cleaning }
+            let protected = Set(readers.values.flatMap { $0 })
+            let id = UUID(); cleaners[id] = resources
+            return Lease(protectedResources: protected) { [self] in _ = lock.withLock { cleaners.removeValue(forKey: id) } }
         }
     }
 }
@@ -41,7 +56,7 @@ enum CacheManagementError: LocalizedError {
     case inUse, cleaning, telegramUnavailable
     var errorDescription: String? {
         switch self {
-        case .inUse: "Close the player, stop casting, and finish or cancel active downloads before clearing cache."
+        case .inUse: "This video is currently in use. Close its player or stop its download before removing it."
         case .cleaning: "Cache cleanup is in progress. Please try again shortly."
         case .telegramUnavailable: "Telegram cache could not be cleared. Connect your Telegram account and try again."
         }
@@ -146,7 +161,7 @@ actor CacheManager {
         return result
     }
     func clear(_ action: CacheCleanup, transport: (any TelegramTransport)?) async throws {
-        let lease = try usage.eviction(); defer { lease.release() }
+        let lease = try usage.eviction(preservingActive: true); defer { lease.release() }
         // Never unlink TDLib files behind its database: native eviction keeps
         // getFile/downloaded-prefix metadata consistent with the disk.
         if action != .subtitles {
@@ -155,7 +170,7 @@ actor CacheManager {
                 guard json.type == "storageStatistics" else { throw CacheManagementError.telegramUnavailable }
                 let stats = TelegramCacheStatistics(json)
                 let selected = action == .videos ? stats.types.intersection(TelegramCacheStatistics.videoTypes) : action == .images ? stats.types.intersection(TelegramCacheStatistics.imageTypes) : stats.types
-                if !selected.isEmpty { _ = try await transport.call("optimizeStorage", Self.optimization(types: selected, days: 0, limit: 0), timeout: 90) }
+                if !selected.isEmpty { _ = try await transport.call("optimizeStorage", Self.optimization(types: selected, days: 0, limit: 0, excluding: lease.protectedResources), timeout: 90) }
             } else if diskBytes(caches.appending(path: "VelagramTelegram")) > 0 {
                 throw CacheManagementError.telegramUnavailable
             }
@@ -168,7 +183,7 @@ actor CacheManager {
         if action == .all {
             httpCache.removeAllCachedResponses()
             try remove(support.appending(path: "Velagram/PlaybackDiagnostics"))
-            for file in temporaryFiles() { try remove(file) }
+            if lease.protectedResources.isEmpty { for file in temporaryFiles() { try remove(file) } }
         }
         if support == FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0] {
             await MainActor.run { TelegramDownloads.shared.refreshAfterCacheCleanup(removeArtwork: action == .images || action == .all) }
@@ -181,20 +196,20 @@ actor CacheManager {
         let days = VideoCacheRetention(rawValue: defaults.object(forKey: VideoCacheRetention.defaultsKey) as? Int ?? 7) ?? .oneWeek
         let gb = defaults.integer(forKey: Self.sizeLimitKey)
         guard days != .forever || gb > 0 else { pendingMaintenance = false; return }
-        guard let lease = try? usage.eviction() else { return }
+        guard let lease = try? usage.eviction(preservingActive: true) else { return }
         defer { lease.release() }
         do {
-            _ = try await transport.call("optimizeStorage", Self.optimization(types: TelegramCacheStatistics.videoTypes, days: days == .forever ? nil : days.rawValue, limit: gb > 0 ? Int64(gb) * 1_000_000_000 : nil), timeout: 60)
+            _ = try await transport.call("optimizeStorage", Self.optimization(types: TelegramCacheStatistics.videoTypes, days: days == .forever ? nil : days.rawValue, limit: gb > 0 ? Int64(gb) * 1_000_000_000 : nil, excluding: lease.protectedResources), timeout: 60)
             if support == FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0] {
                 await MainActor.run { TelegramDownloads.shared.refreshAfterCacheCleanup(removeArtwork: false) }
             }
             lastMaintenance = now; pendingMaintenance = false
         } catch { /* Retry on the next idle foreground; no destructive fallback. */ }
     }
-    nonisolated static func optimization(types: Set<String>, days: Int?, limit: Int64?) -> [String: TelegramJSON] {
+    nonisolated static func optimization(types: Set<String>, days: Int?, limit: Int64?, excluding resources: Set<String> = []) -> [String: TelegramJSON] {
         ["size": .integer(limit ?? 9_007_199_254_740_991), "ttl": .integer(days.map { Int64($0) * 86400 } ?? Int64(Int32.max)),
          "count": .integer(Int64(Int32.max)), "immunity_delay": .integer(0),
-         "file_types": .array(types.sorted().map { .request($0) }), "chat_ids": .array([]), "exclude_chat_ids": .array([]),
+         "file_types": .array(types.sorted().map { .request($0) }), "chat_ids": .array([]), "exclude_chat_ids": .array(resources.compactMap { $0.hasPrefix("chat:") ? Int64($0.dropFirst(5)) : nil }.sorted().map(TelegramJSON.integer)),
          "return_deleted_file_statistics": .bool(false), "chat_limit": .integer(0)]
     }
     private func remove(_ url: URL) throws { if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) } }

@@ -9,6 +9,7 @@ private final class TelegramFixtureBundle: NSObject {}
 
 struct TelegramPlaybackTests {
     @MainActor @Test func matroskaStreamsThroughTDLibRangeBridgeWithAudioAndSubtitles() async throws {
+        await VLCSessionLifetime.waitUntilRetired()
         let url = try #require(Bundle(for: TelegramFixtureBundle.self).url(forResource: "TelegramPlayback", withExtension: "mkv"))
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let file = TelegramJSON.request("file", ["id": .integer(1), "size": .integer(Int64(size)), "local": .object([
@@ -28,7 +29,7 @@ struct TelegramPlaybackTests {
         player.drawable = surface
         player.media = VLCMedia(url: stream)
         player.play()
-        defer { player.stop(); player.drawable = nil }
+        defer { session.stop() }
         var advanced = false
         for _ in 0..<80 {
             try await Task.sleep(for: .milliseconds(100))
@@ -45,6 +46,7 @@ struct TelegramPlaybackTests {
             if player.time.intValue >= 1500 { sought = true; break }
         }
         #expect(sought, "Seeking must reach the requested portion of the Telegram media, not restart near zero.")
+        await session.close()
     }
 }
 
@@ -147,6 +149,26 @@ private actor MissingPlaybackCacheTransport: TelegramTransport {
 }
 
 struct TelegramReadAheadTests {
+    @Test @MainActor func halfDownloadedEpisodePlaysCachedBytesAndSeeksWithoutDiscardingThem() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let half = 4_194_304
+        let payload = Data(repeating: 0x32, count: half) + Data(repeating: 0x91, count: half)
+        try payload.write(to: url); defer { try? FileManager.default.removeItem(at: url) }
+        let transport = SharedPartialDownloadTransport(path: url.path, size: Int64(payload.count))
+        let downloads = TelegramDownloads()
+        downloads.active[1] = TelegramMedia(chatID: 1, messageID: 1, fileID: 1, name: "episode.mkv", caption: "", date: .now, size: Int64(payload.count), duration: 100, mimeType: "video/x-matroska", thumbnailFileID: nil, kind: .video, remoteURL: nil)
+        let reader = TelegramFileReader(transport: transport, fileID: 1, bufferTimeout: 3, downloads: downloads)
+        #expect(try await reader.read(offset: 0, count: 1024) == payload.prefix(1024))
+        #expect(await transport.offsets.isEmpty)
+        let seek: Int64 = 6_291_456
+        #expect(try await reader.read(offset: seek, count: 1024) == payload[Int(seek)..<(Int(seek) + 1024)])
+        #expect(await transport.offsets == [seek])
+        #expect(try await reader.read(offset: 0, count: 1024) == payload.prefix(1024))
+        await downloads.endPlayback(transport: transport, fileID: 1, owner: reader.downloadOwner)
+        #expect(await transport.offsets == [seek])
+        #expect(await transport.destructiveCalls.isEmpty)
+        #expect(downloads.active[1] != nil)
+    }
     @Test func sequentialCachedReadsDoNotWaitForTDLibPerHTTPChunk() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let payload = Data(repeating: 0x5A, count: 8_388_608)
@@ -161,7 +183,7 @@ struct TelegramReadAheadTests {
         #expect(await transport.prefixQueries == 0, "A completed file needs no prefix queries.")
     }
 
-    @Test func partialCacheDoesNotServeSparseHolesAndExtendsBeforeWindowStops() async throws {
+    @Test func partialCacheDownloadsContinuouslyAndPrioritizesUncachedSeeks() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let size = 24_117_248
         let payload = Data(repeating: 0x36, count: size)
@@ -173,9 +195,10 @@ struct TelegramReadAheadTests {
         _ = try await reader.read(offset: 0, count: 262_144)
         #expect(await transport.downloadOffsets == [0])
         _ = try await reader.read(offset: 14_155_776, count: 262_144)
-        #expect(await transport.downloadOffsets == [0, 14_155_776], "Refill must overlap the old 16 MB window while downloading is still active.")
+        #expect(await transport.downloadOffsets == [0], "Reading near the former 16 MB boundary must not restart a continuous download.")
         _ = try await reader.read(offset: 22_020_096, count: 262_144)
-        #expect(await transport.downloadOffsets == [0, 14_155_776, 22_020_096], "An unconfirmed seek range must go through TDLib.")
+        #expect(await transport.downloadOffsets == [0, 22_020_096], "An unconfirmed seek must still prioritize the missing bytes.")
+        #expect(await transport.downloadLimits == [0, 0], "Playback downloads must not auto-stop at a finite chunk boundary.")
     }
 }
 
@@ -187,6 +210,7 @@ private actor ReadAheadTransport: TelegramTransport {
     var fileQueries = 0
     var prefixQueries = 0
     var downloadOffsets: [Int64] = []
+    var downloadLimits: [Int64] = []
     private var confirmedEnd: Int64 = 1_048_576
     init(path: String, size: Int64, completed: Bool) { self.path = path; self.size = size; self.completed = completed }
     func request(_ query: TelegramJSON, timeout: TimeInterval) async throws -> TelegramJSON {
@@ -202,9 +226,9 @@ private actor ReadAheadTransport: TelegramTransport {
         case "downloadFile":
             let offset = query["offset"].int64 ?? 0
             downloadOffsets.append(offset)
-            // Report only part of each new window as downloaded. The reader
-            // must never treat a download request as proof bytes have arrived.
-            confirmedEnd = min(size, offset + 2_097_152)
+            downloadLimits.append(query["limit"].int64 ?? -1)
+            // Simulate progress while leaving the file's tail unconfirmed.
+            confirmedEnd = min(size, offset + 16_777_216)
             return .request("ok")
         default: return .request("ok")
         }
@@ -246,6 +270,159 @@ struct PlaybackRoutingTests {
             let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
             #expect(components.queryItems?.first(where: { $0.name == "url" })?.value == source.absoluteString)
             #expect(player.playURL(URL(fileURLWithPath: "/private/movie.mp4")) == nil)
+        }
+    }
+}
+
+@MainActor private final class LevelPanFixture: UIPanGestureRecognizer {
+    var testVelocity = CGPoint(x: 0, y: -100)
+    var testPoint = CGPoint(x: 320, y: 300)
+    override func velocity(in view: UIView?) -> CGPoint { testVelocity }
+    override func location(in view: UIView?) -> CGPoint { testPoint }
+}
+
+struct PlayerOverhaulUnitTests {
+    @MainActor @Test func levelPanYieldsToSpeedHoldAndControlsLock() {
+        let gestures = PlayerGestureCoordinator()
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let pan = LevelPanFixture()
+        view.addGestureRecognizer(pan)
+        #expect(gestures.gestureRecognizerShouldBegin(pan))
+        pan.testVelocity = CGPoint(x: 100, y: 20)
+        #expect(!gestures.gestureRecognizerShouldBegin(pan))
+        pan.testVelocity = CGPoint(x: 0, y: -100)
+        gestures.canAdjustLevels = false
+        #expect(!gestures.gestureRecognizerShouldBegin(pan))
+        gestures.canAdjustLevels = true
+        gestures.handleHold(state: .began, at: .zero)
+        #expect(!gestures.gestureRecognizerShouldBegin(pan))
+        gestures.handleHold(state: .ended, at: .zero)
+        #expect(gestures.gestureRecognizerShouldBegin(pan))
+        pan.testPoint = CGPoint(x: 320, y: 760)
+        #expect(!gestures.gestureRecognizerShouldBegin(pan))
+    }
+
+    @Test func levelGesturesUsePhysicalSidesAndClampValues() {
+        let size = CGSize(width: 400, height: 800)
+        #expect(PlayerGestureLevel.target(at: CGPoint(x: 80, y: 300), size: size) == .brightness)
+        #expect(PlayerGestureLevel.target(at: CGPoint(x: 320, y: 300), size: size) == .volume)
+        #expect(PlayerGestureLevel.target(at: CGPoint(x: 200, y: 300), size: size) == nil)
+        #expect(PlayerGestureLevel.target(at: CGPoint(x: 10, y: 300), size: size) == nil)
+        #expect(abs(PlayerGestureLevel.adjusted(0.4, delta: 0.2) - 0.6) < 0.001)
+        #expect(PlayerGestureLevel.adjusted(0.4, delta: 2) == 1)
+        #expect(PlayerGestureLevel.adjusted(0.4, delta: -2) == 0)
+    }
+
+    @MainActor @Test func holdDragTracksProgressAndCommitsOncePerTouch() {
+        let gestures = PlayerGestureCoordinator()
+        var holds: [Bool] = []
+        var progress: CGFloat = 0
+        var commits = 0
+        gestures.onHold = { holds.append($0) }
+        gestures.onHoldDrag = { progress = $0 }
+        gestures.onHoldSwipe = { commits += 1 }
+        gestures.handleHold(state: .began, at: .zero)
+        gestures.handleHold(state: .changed, at: CGPoint(x: 0, y: 36))
+        #expect(progress == 0.5)
+        #expect(commits == 0)
+        gestures.handleHold(state: .changed, at: CGPoint(x: 100, y: 72))
+        #expect(progress == 0)
+        gestures.handleHold(state: .changed, at: CGPoint(x: 0, y: 72))
+        gestures.handleHold(state: .changed, at: CGPoint(x: 0, y: 100))
+        #expect(commits == 1)
+        gestures.handleHold(state: .ended, at: .zero)
+        #expect(progress == 0)
+        #expect(holds == [true, false])
+        gestures.handleHold(state: .began, at: .zero)
+        gestures.handleHold(state: .changed, at: CGPoint(x: 0, y: -90))
+        #expect(progress == 0)
+        gestures.handleHold(state: .cancelled, at: .zero)
+        #expect(commits == 1)
+    }
+
+    @MainActor @Test func firstTapIsSynchronousAndDoubleTapTogglesOverlayOnlyOnce() {
+        let gestures = PlayerGestureCoordinator()
+        var visible = false
+        var skips: [CGFloat] = []
+        gestures.onTap = { visible.toggle() }
+        gestures.onDoubleTap = { skips.append($0) }
+        let start = ProcessInfo.processInfo.systemUptime
+        gestures.handleTap(at: CGPoint(x: 90, y: 30), time: start, width: 100)
+        #expect(visible) // Must already be delivered, without a timer/run-loop hop.
+        #expect(ProcessInfo.processInfo.systemUptime - start < 0.1)
+        gestures.handleTap(at: CGPoint(x: 90, y: 30), time: start + 0.1, width: 100)
+        #expect(visible)
+        #expect(skips == [0.9])
+        gestures.handleTap(at: CGPoint(x: 50, y: 30), time: start + 1, width: 100)
+        #expect(!visible)
+    }
+
+    @Test(arguments: [1.0, 1.25, 1.5, 2.0]) func speedUsesMediaAdvancement(rate: Double) throws {
+        var meter = PlaybackSpeedMeter()
+        var result: Double?
+        for tick in 0...45 {
+            let wall = Double(tick) * 0.2
+            result = meter.sample(mediaTime: wall * rate, uptime: wall, requestedRate: rate, stable: true) ?? result
+        }
+        #expect(abs(try #require(result) - rate) < 0.001)
+        #expect(meter.sample(mediaTime: 99, uptime: 7, requestedRate: rate, stable: true) == nil)
+        #expect(meter.sample(mediaTime: 100, uptime: 8, requestedRate: rate, stable: false) == nil)
+        #expect(meter.sample(mediaTime: 100, uptime: 20, requestedRate: rate, stable: true) == nil)
+    }
+
+    @Test func speedDoesNotTreatAcknowledgementAsSuccess() throws {
+        var meter = PlaybackSpeedMeter()
+        var measured: Double?
+        for second in 0...10 {
+            measured = meter.sample(mediaTime: Double(second), uptime: Double(second), requestedRate: 2, stable: true) ?? measured
+        }
+        #expect(try #require(measured) == 1)
+    }
+
+    @Test func indexedCaptionsKeepLongOverlapsAndSeekBackwards() {
+        let cues = [SubtitleCue(startTime: 0, endTime: 1000, text: "שלום")]
+            + (1...500).map { SubtitleCue(startTime: Double($0), endTime: Double($0) + 0.5, text: "cue \($0)") }
+        let index = PlaybackCaptionIndex(cues: cues)
+        for time in [0.0, 1.2, 499.2, 501, 1000, 30.3, -1] {
+            #expect(index.text(at: time) == CaptionTimeline.text(at: time, cues: cues))
+        }
+    }
+
+    @MainActor @Test func orderedProgressSnapshotsPreserveLegacyEncoding() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = PlaybackProgressWriter()
+        let url = root.appending(path: "progress.json")
+        for second in 0...40 {
+            writer.write(["fixture": DirectProgress(position: Double(second), duration: 100, updated: Date(timeIntervalSince1970: 0))], to: url)
+        }
+        await writer.flush()
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let restored = try decoder.decode([String: DirectProgress].self, from: Data(contentsOf: url))
+        #expect(restored["fixture"]?.position == 40)
+        #expect(restored["fixture"]?.updated == Date(timeIntervalSince1970: 0))
+    }
+}
+
+private actor SharedPartialDownloadTransport: TelegramTransport {
+    nonisolated let updates = AsyncStream<TelegramJSON> { $0.finish() }
+    let path: String
+    let size: Int64
+    var offsets: [Int64] = []
+    var destructiveCalls: [String] = []
+    init(path: String, size: Int64) { self.path = path; self.size = size }
+    func request(_ query: TelegramJSON, timeout: TimeInterval) async throws -> TelegramJSON {
+        switch query.type {
+        case "getFile":
+            return .request("file", ["id": .integer(1), "size": .integer(size), "local": .object([
+                "path": .string(path), "is_downloading_completed": .bool(false), "is_downloading_active": .bool(true), "downloaded_size": .integer(size / 2)])])
+        case "getFileDownloadedPrefixSize":
+            let offset = query["offset"].int64 ?? 0
+            let end = offset < size / 2 ? size / 2 : (offsets.contains(where: { $0 <= offset }) ? size : offset)
+            return .request("fileDownloadedPrefixSize", ["size": .integer(max(0, end - offset))])
+        case "downloadFile": offsets.append(query["offset"].int64 ?? 0); return .request("ok")
+        case "deleteFile", "cancelDownloadFile": destructiveCalls.append(query.type); return .request("ok")
+        default: return .request("ok")
         }
     }
 }

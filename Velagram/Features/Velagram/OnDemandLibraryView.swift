@@ -15,6 +15,11 @@ struct IPTVSourcePlayerView: View {
             guard let replay = stream.catchupReplay, let next = VelagramStore.shared.nextCatchup(after: replay) else { return }
             continuedStream = OnDemandLibraryView.playable(next)
         }).id(stream.id)
+            .overlay(alignment: .topTrailing) {
+                RemoteSourceDownloadControl(candidate: stream.candidate, request: request)
+                    .padding(8).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.trailing, 16).padding(.top, 64)
+            }
     }
 }
 
@@ -39,15 +44,19 @@ struct OnDemandLibraryView: View {
             NavigationLink("Hidden categories") { HiddenIPTVSourcesView() }
             Section("Movies & imported episodes") {
                 ForEach(store.visibleChannels.filter { $0.contentKind != nil && (category == "All" || $0.group == category) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }) { entry in
-                    Button { selected = Self.playable(entry) } label: {
-                        HStack(spacing: 12) {
-                            ChannelArtwork(channel: entry).frame(width: 56, height: 80)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(entry.name).font(.headline)
-                                Text(entry.group).font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button { selected = Self.playable(entry) } label: {
+                            HStack(spacing: 12) {
+                                ChannelArtwork(channel: entry).frame(width: 56, height: 80)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(entry.name).font(.headline)
+                                    Text(entry.group).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
-                        }
-                    }.buttonStyle(.plain)
+                        }.buttonStyle(.plain)
+                        Spacer(minLength: 8)
+                        RemoteSourceDownloadControl(candidate: Self.playable(entry).candidate, artworkURL: entry.logo)
+                    }
                 }
             }
             Section("Xtream series") {
@@ -88,7 +97,13 @@ private struct IPTVSeriesView: View {
         List {
             if loading { ProgressView("Loading episodes…") }
             if let failure { Text(failure) }
-            ForEach(episodes) { entry in Button(entry.name) { selected = OnDemandLibraryView.playable(entry) } }
+            ForEach(episodes) { entry in
+                HStack {
+                    Button(entry.name) { selected = OnDemandLibraryView.playable(entry) }.buttonStyle(.plain)
+                    Spacer()
+                    RemoteSourceDownloadControl(candidate: OnDemandLibraryView.playable(entry).candidate, artworkURL: entry.logo)
+                }
+            }
         }.navigationTitle(show.name)
             .task {
                 defer { loading = false }

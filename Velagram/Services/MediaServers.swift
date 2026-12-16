@@ -109,6 +109,20 @@ struct MediaServerClient: Sendable {
         url.queryItems = [.init(name: "maxWidth", value: "400"), .init(name: "tag", value: tag), .init(name: "api_key", value: token)]
         return url.url
     }
+    /// Use the provider's authenticated file endpoint for offline copies.
+    func downloadSource(_ item: ServerItem) -> PlaybackSource {
+        PlaybackSource(url: server.url.appending(path: "Items/\(item.id)/Download"),
+                       headers: headers, subtitles: [], preferredPeakBitRate: nil)
+    }
+
+    func downloadCandidate(_ item: ServerItem) -> PlaybackCandidate {
+        PlaybackCandidate(id: "server:\(server.id):" + item.id,
+            preference: .init(providerID: "server:\(server.id)", serverName: item.Name, audioLanguage: ""),
+            providerName: server.kind.rawValue + " · " + server.name, subtitleKind: .unknown,
+            sourceIdentity: server.kind == .jellyfin ? .jellyfin : .emby,
+            resolveDownload: { downloadSource(item) }) { try await playbackSource(item) }
+    }
+
     struct PlaybackInfo: Decodable {
         let MediaSources: [MediaSource]?
         let PlaySessionId: String?
@@ -289,7 +303,8 @@ struct MediaServerPlaybackProvider: PlaybackProvider {
             PlaybackCandidate(id: id + ":" + item.id,
                 preference: .init(providerID: id, serverName: item.Name + " · " + item.detailLabel, audioLanguage: ""),
                 providerName: client.server.kind.rawValue + " · " + client.server.name, subtitleKind: .unknown,
-                sourceIdentity: client.server.kind == .jellyfin ? .jellyfin : .emby) {
+                sourceIdentity: client.server.kind == .jellyfin ? .jellyfin : .emby,
+                resolveDownload: { client.downloadSource(item) }) {
                     try await client.playbackSource(item)
                 }
         }

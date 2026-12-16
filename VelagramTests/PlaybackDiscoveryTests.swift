@@ -671,3 +671,66 @@ private final class MediaServerFixtureProtocol: URLProtocol, @unchecked Sendable
     }
     override func stopLoading() { }
 }
+
+@Suite("Offline provider downloads")
+struct OfflineProviderDownloadTests {
+    private actor Attempts {
+        var urls: [URL] = []
+        func append(_ url: URL) { urls.append(url) }
+    }
+
+    private func candidate() -> PlaybackCandidate {
+        PlaybackCandidate(id: "offline-test", preference: .init(providerID: "test", serverName: "Film", audioLanguage: ""),
+            providerName: "Test", subtitleKind: .unknown,
+            resolveDownload: { PlaybackSource(url: URL(string: "https://example.com/original.mkv")!, headers: ["Authorization": "test"], subtitles: [], preferredPeakBitRate: nil) }) {
+                PlaybackSource(url: URL(string: "https://example.com/stream.m3u8")!, headers: [:], subtitles: [], preferredPeakBitRate: nil)
+            }
+    }
+
+    @Test("Original file is preferred and keeps authentication headers")
+    func originalFile() async throws {
+        let attempts = Attempts()
+        try await candidate().saveForOffline { source in
+            #expect(source.headers["Authorization"] == "test")
+            await attempts.append(source.url)
+        }
+        #expect(await attempts.urls.map(\.lastPathComponent) == ["original.mkv"])
+    }
+
+    @Test("Unavailable original file falls back to the VOD stream")
+    func fallback() async throws {
+        let attempts = Attempts()
+        try await candidate().saveForOffline { source in
+            await attempts.append(source.url)
+            if source.url.pathExtension == "mkv" { throw URLError(.resourceUnavailable) }
+        }
+        #expect(await attempts.urls.map(\.lastPathComponent) == ["original.mkv", "stream.m3u8"])
+    }
+
+    @Test("Cancelling an original download never starts the stream fallback")
+    func cancellation() async {
+        let attempts = Attempts()
+        do {
+            try await candidate().saveForOffline { source in
+                await attempts.append(source.url)
+                throw URLError(.cancelled)
+            }
+            Issue.record("Expected cancellation")
+        } catch { #expect((error as? URLError)?.code == .cancelled) }
+        #expect(await attempts.urls.count == 1)
+    }
+
+    @Test("Server downloads use the file endpoint with authentication and stable identity")
+    func serverDownload() async throws {
+        let item = try JSONDecoder().decode(ServerItem.self, from: Data(#"{"Id":"film-id","Name":"Film","Type":"Movie"}"#.utf8))
+        let server = MediaServer(id: UUID(), name: "Home", url: URL(string: "https://example.com/jellyfin")!, userID: "user", kind: .jellyfin)
+        let client = MediaServerClient(server: server, token: "secret")
+        let candidate = client.downloadCandidate(item)
+        let resolve = try #require(candidate.resolveDownload)
+        let source = try await resolve()
+        #expect(source.url.path == "/jellyfin/Items/film-id/Download")
+        #expect(source.headers["X-Emby-Token"] == "secret")
+        #expect(candidate.id == "server:\(server.id):film-id")
+        #expect(candidate.sourceIdentity == .jellyfin)
+    }
+}

@@ -812,10 +812,13 @@ final class AppEnvironment: ObservableObject {
         return exactReleaseDate <= now
     }
 
-    func refreshContinueWatchingForNewEpisodes() async {
-        guard !isRefreshingCompletedSeries else { return }
-        isRefreshingCompletedSeries = true
-        defer { isRefreshingCompletedSeries = false }
+    func refreshContinueWatchingForNewEpisodes(for media: MediaItem? = nil) async {
+        // A title opened during Home's refresh must still recover its own selection.
+        if media == nil {
+            guard !isRefreshingCompletedSeries else { return }
+            isRefreshingCompletedSeries = true
+        }
+        defer { if media == nil { isRefreshingCompletedSeries = false } }
 
         let manualRequests = library.progress.filter { $0.episode?.isManuallyEntered == true }
             .map { PlaybackRequest(media: $0.media, episode: $0.episode) }
@@ -831,14 +834,16 @@ final class AppEnvironment: ObservableObject {
             }
         }
         await removeUnavailableQueuedEpisodes()
+        library.recoverLegacySeriesSelections(additionalMedia: media.map { [$0] } ?? [])
 
         for completedRequest in library.completedSeriesRequests {
+            if let media, completedRequest.media.artworkIdentityKey != media.artworkIdentityKey { continue }
             guard !Task.isCancelled,
                   let completedEpisode = completedRequest.episode else { continue }
             do {
                 let show = try await tmdbDetails(for: completedRequest.media)
                 let seasons = show.seasons
-                    .filter { $0.number >= completedEpisode.seasonNumber }
+                    .filter { $0.number > 0 && $0.number >= completedEpisode.seasonNumber }
                     .sorted { $0.number < $1.number }
 
                 for season in seasons {
@@ -864,6 +869,7 @@ final class AppEnvironment: ObservableObject {
                             break
                         }
 
+                        guard library.latestProgress(for: show) == nil else { break }
                         library.promoteToContinueWatching(
                             PlaybackRequest(
                                 media: show,

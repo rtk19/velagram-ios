@@ -48,10 +48,12 @@ struct PlaybackCandidate: Identifiable, Sendable {
     let sourceIdentity: SourceIdentity
     let subtitleKind: StreamSubtitleKind
     let displayMetadata: StreamDisplayMetadata?
+    let resolveDownload: (@Sendable () async throws -> PlaybackSource)?
     let resolve: @Sendable () async throws -> PlaybackSource
 
     init(id: String, preference: PlaybackSourcePreference, providerName: String,
          subtitleKind: StreamSubtitleKind, displayMetadata: StreamDisplayMetadata? = nil, sourceIdentity: SourceIdentity? = nil,
+         resolveDownload: (@Sendable () async throws -> PlaybackSource)? = nil,
          resolve: @escaping @Sendable () async throws -> PlaybackSource) {
         self.id = id
         self.preference = preference
@@ -60,8 +62,29 @@ struct PlaybackCandidate: Identifiable, Sendable {
             SourceIdentity(id: preference.providerID, name: providerName, systemImage: "globe", tint: .orange))
         self.subtitleKind = subtitleKind
         self.displayMetadata = displayMetadata
+        self.resolveDownload = resolveDownload
         self.resolve = resolve
     }
+
+    /// Prefer the original file when supplied, then try the playable VOD stream.
+    func saveForOffline(using save: @Sendable (PlaybackSource) async throws -> Void) async throws {
+        try Task.checkCancellation()
+        if let resolveDownload {
+            do {
+                let source = try await resolveDownload()
+                try Task.checkCancellation()
+                try await save(source)
+                return
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                try Task.checkCancellation()
+            }
+        }
+        let source = try await resolve()
+        try Task.checkCancellation()
+        try await save(source)
+    }
+
 }
 
 struct StreamDisplayMetadata: Sendable {
@@ -244,7 +267,7 @@ final class PlaybackDiscovery {
                 candidate.preference.audioLanguage == "ja" ? .embeddedEnglish : .selectable
         } else { subtitleKind = candidate.subtitleKind }
         let verified = PlaybackCandidate(id: candidate.id, preference: candidate.preference, providerName: candidate.providerName,
-            subtitleKind: subtitleKind, displayMetadata: candidate.displayMetadata, sourceIdentity: candidate.sourceIdentity, resolve: candidate.resolve)
+            subtitleKind: subtitleKind, displayMetadata: candidate.displayMetadata, sourceIdentity: candidate.sourceIdentity, resolveDownload: candidate.resolveDownload, resolve: candidate.resolve)
         PlaybackStartupTrace.mark(
             "candidate DONE id=\(candidate.id) total=\(PlaybackStartupTrace.duration(since: perfStart))ms"
         )

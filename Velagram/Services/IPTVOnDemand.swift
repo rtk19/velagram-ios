@@ -4,6 +4,8 @@ struct IPTVAccount: Identifiable, Codable, Sendable {
     var id: UUID
     var server: URL
     var name: String
+    // nil preserves legacy accounts; an explicit empty list imports no category.
+    var categorySelection: [String: [String]]? = nil
 }
 struct IPTVCredentials: Codable, Sendable { let username: String; let password: String }
 struct IPTVSeries: Identifiable, Codable, Sendable {
@@ -13,6 +15,30 @@ struct IPTVSeries: Identifiable, Codable, Sendable {
     let tmdbID: Int?
     var group: String?
     var cover: URL?
+}
+
+struct IPTVSetupCategory: Identifiable, Sendable {
+    let id: String
+    let kind: String
+    let categoryID: String
+    let name: String
+}
+struct IPTVSetupDraft: Identifiable, Sendable {
+    let id = UUID()
+    var playlist: PlaylistImport? = nil
+    var account: IPTVAccount? = nil
+    var credentials: IPTVCredentials? = nil
+    var categories: [IPTVSetupCategory]
+    static func playlist(_ parsed: PlaylistImport) -> Self {
+        Self(playlist: parsed, categories: Set(parsed.channels.map(\.group)).sorted().map {
+            IPTVSetupCategory(id: "playlist:" + $0, kind: "Playlist", categoryID: $0, name: $0)
+        })
+    }
+    func selection(_ included: Set<String>) -> [String: [String]] {
+        ["Live TV", "Movies", "Series"].reduce(into: [:]) { result, kind in
+            result[kind] = categories.filter { $0.kind == kind && included.contains($0.id) }.map(\.categoryID)
+        }
+    }
 }
 
 struct IPTVOnDemandClient: Sendable {
@@ -40,12 +66,15 @@ struct IPTVOnDemandClient: Sendable {
     }
     // Request only visible category catalogs when exclusions exist. Keep concurrency bounded.
     func catalogRows(_ action: String, groups: [String: String], excluding hidden: Set<String>) async throws -> [[String: Any]] {
-        if !hidden.isEmpty && groups.isEmpty { throw VelagramNetworkError.invalidResponse }
-        if hidden.isDisjoint(with: Set(groups.values)) {
+        let kind = action == "get_live_streams" ? "Live TV" : (action == "get_vod_streams" ? "Movies" : "Series")
+        let selected = account.categorySelection.map { Set($0[kind] ?? []) }
+        if selected?.isEmpty == true { return [] }
+        if (selected != nil || !hidden.isEmpty) && groups.isEmpty { throw VelagramNetworkError.invalidResponse }
+        if selected == nil && hidden.isDisjoint(with: Set(groups.values)) {
             guard let rows = try await json(action) as? [[String: Any]] else { throw VelagramNetworkError.invalidResponse }
             return rows
         }
-        let ids = groups.keys.filter { !hidden.contains(groups[$0] ?? "") }.sorted()
+        let ids = groups.keys.filter { (selected?.contains($0) ?? true) && !hidden.contains(groups[$0] ?? "") }.sorted()
         var data: [Data] = []
         for offset in stride(from: 0, to: ids.count, by: 4) {
             try Task.checkCancellation()
@@ -63,7 +92,10 @@ struct IPTVOnDemandClient: Sendable {
         return try data.flatMap {
             guard let rows = try JSONSerialization.jsonObject(with: $0) as? [[String: Any]] else { throw VelagramNetworkError.invalidResponse }
             return rows
-        }.filter { !hidden.contains(groups[Self.string($0["category_id"]) ?? ""] ?? "") }
+        }.filter {
+            let id = Self.string($0["category_id"]) ?? ""
+            return (selected?.contains(id) ?? true) && !hidden.contains(groups[id] ?? "")
+        }
     }
     func liveChannels(excluding hidden: Set<String> = []) async throws -> [LiveChannel] {
         let groups = (try? await categories("get_live_categories")) ?? [:]
@@ -148,33 +180,40 @@ struct IPTVPlaybackProvider: PlaybackProvider {
     let accounts: [IPTVAccount]
     let series: [IPTVSeries]
     let credentials: [UUID: IPTVCredentials]
-    var programs: [GuideProgram] = []
     var id: String { "iptv" }
-    static func matches(_ channel: LiveChannel, context: PlaybackLookupContext) -> Bool {
-        guard channel.contentKind != nil else { return false }
+    static func matches(_ channel: LiveChannel, context: PlaybackLookupContext, normalizedTitles: Set<String>? = nil) -> Bool {
+        guard channel.contentKind == (context.request.episode == nil ? "movie" : "episode") else { return false }
         let ep = context.request.episode
         if let tmdb = channel.catalogTMDBID, let wanted = context.request.media.tmdbID, tmdb == wanted {
             if let ep { return TelegramClassification.episode(in: channel.name).map { $0.season == ep.seasonNumber && $0.episode == ep.number } ?? false }
             return channel.contentKind == "movie"
         }
         let media = TelegramMedia(chatID: 0, messageID: 0, fileID: nil, name: channel.name, caption: "", date: .distantPast, size: 0, duration: 0, mimeType: "video/mp4", thumbnailFileID: nil, kind: .video, remoteURL: channel.url)
-        return TelegramCatalogMatching.score(media, context: context) != nil
+        return TelegramCatalogMatching.score(media, context: context, normalizedTitles: normalizedTitles) != nil
     }
     func candidates(for context: PlaybackLookupContext) async throws -> [PlaybackCandidate] {
-        var matches = entries.filter { Self.matches($0, context: context) }
-        for channel in entries where channel.contentKind == nil {
-            guard let guideID = channel.guideID, let program = programs.first(where: { $0.channelID == guideID && $0.start <= .now && $0.end > .now }) else { continue }
-            var event = channel
-            event.name = program.title
-            event.contentKind = context.request.episode == nil ? "movie" : "episode"
-            if Self.matches(event, context: context) { event.name += " · Live on " + channel.name; matches.append(event) }
+        try Task.checkCancellation()
+        let aliases = Set(TelegramCatalogMatching.aliases(context).map(TelegramCatalogMatching.normalized).filter { !$0.isEmpty })
+        var matches: [LiveChannel] = []
+        for channel in entries {
+            try Task.checkCancellation()
+            guard channel.contentKind == (context.request.episode == nil ? "movie" : "episode") else { continue }
+            // A catalog can contain tens of thousands of titles. This loop
+            // doesn't suspend, so drain regex/NSString temporaries per entry.
+            let match: LiveChannel? = autoreleasepool {
+                Self.matches(channel, context: context, normalizedTitles: aliases) ? channel : nil
+            }
+            if let match { matches.append(match) }
         }
         if let ep = context.request.episode {
-            let aliases = TelegramCatalogMatching.aliases(context).map(TelegramCatalogMatching.normalized)
-            let shows = series.filter { show in
-                if let tmdb = show.tmdbID, let wanted = context.request.media.tmdbID { return tmdb == wanted }
-                let name = TelegramCatalogMatching.normalized(TelegramClassification.cleanTitle(show.name))
-                return aliases.contains(name)
+            var shows: [IPTVSeries] = []
+            for show in series {
+                try Task.checkCancellation()
+                let matched = autoreleasepool {
+                    if let tmdb = show.tmdbID, let wanted = context.request.media.tmdbID { return tmdb == wanted }
+                    return aliases.contains(TelegramCatalogMatching.normalized(TelegramClassification.cleanTitle(show.name)))
+                }
+                if matched { shows.append(show) }
             }
             try await withThrowingTaskGroup(of: [LiveChannel].self) { group in
                 for show in shows {

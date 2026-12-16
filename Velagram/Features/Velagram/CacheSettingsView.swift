@@ -64,7 +64,7 @@ struct CacheSettingsView: View {
                 cleanupButton(.subtitles, symbol: "captions.bubble")
                 cleanupButton(.all, symbol: "trash")
             } header: { Text("Clear cache") } footer: {
-                Text("Clears temporary files only. Your Telegram login, watch history, favorites, playlists, subtitle sync settings, and saved offline downloads are kept.")
+                Text("Clears temporary files only. Your Telegram login, watch history, favorites, playlists, subtitle sync settings, and saved offline downloads are kept. Cache from Telegram chats with active downloads or playback is kept until they finish.")
             }.disabled(busy).listRowBackground(VelagramTheme.surface)
             Section {
                 LabeledContent("Saved offline videos", value: bytes(overview.savedDownloads))
@@ -72,6 +72,7 @@ struct CacheSettingsView: View {
                 Button("Delete all downloads", role: .destructive) { clearDownloads = true }.disabled(busy || overview.savedDownloads == 0)
             } header: { Text("Offline downloads") } footer: { Text("Manage saved videos separately; Clear all cache does not delete them.") }
                 .listRowBackground(VelagramTheme.surface)
+            WatchedCleanupSettings()
             if cleaning { Section { HStack { ProgressView(); Text("Clearing cache…") } } }
             if let notice { Section { Text(notice).foregroundStyle(.secondary) } }
         }
@@ -129,3 +130,145 @@ struct CacheSettingsView: View {
         Task { await CacheManager.shared.maintain(transport: transport, force: true); await refresh() }
     }
 }
+
+/// Manual "mark watched" cleanup choices. A title rule takes precedence over
+/// the global default; marking watched and deleting local data remain separate.
+enum WatchedCleanupPolicy: String, CaseIterable, Identifiable {
+    case ask, always, never
+    var id: String { rawValue }
+    var title: String { switch self { case .ask: "Ask every time"; case .always: "Always delete"; case .never: "Never delete" } }
+}
+struct WatchedCleanupPreferences {
+    let defaults: UserDefaults
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    static let globalKey = "storage.watchedCleanup.policy"
+    static let titlesKey = "storage.watchedCleanup.titles"
+    static let namesKey = "storage.watchedCleanup.titleNames"
+    var global: WatchedCleanupPolicy { WatchedCleanupPolicy(rawValue: defaults.string(forKey: Self.globalKey) ?? "") ?? .ask }
+    func policy(for media: MediaItem) -> WatchedCleanupPolicy {
+        let rules = defaults.dictionary(forKey: Self.titlesKey) as? [String: String] ?? [:]
+        return rules[media.artworkIdentityKey].flatMap(WatchedCleanupPolicy.init(rawValue:)) ?? global
+    }
+    func set(_ policy: WatchedCleanupPolicy, title: MediaItem? = nil) {
+        guard let title else { defaults.set(policy.rawValue, forKey: Self.globalKey); return }
+        var rules = defaults.dictionary(forKey: Self.titlesKey) as? [String: String] ?? [:]
+        var names = defaults.dictionary(forKey: Self.namesKey) as? [String: String] ?? [:]
+        rules[title.artworkIdentityKey] = policy.rawValue; names[title.artworkIdentityKey] = title.title
+        defaults.set(rules, forKey: Self.titlesKey); defaults.set(names, forKey: Self.namesKey)
+    }
+}
+@MainActor @Observable final class WatchedEpisodeCleanupFlow {
+    struct Prompt: Identifiable {
+        let id = UUID()
+        let requests: [PlaybackRequest]
+        let bytes: Int64
+        var size: String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    }
+    var prompt: Prompt?
+    var error: String?
+    private var generation = UUID()
+    func offer(_ requests: [PlaybackRequest]) {
+        let token = UUID(); generation = token
+        Task {
+            let preferences = WatchedCleanupPreferences()
+            let wanted = requests.filter { preferences.policy(for: $0.media) != .never }
+            let automatic = wanted.filter { preferences.policy(for: $0.media) == .always }
+            let ask = wanted.filter { preferences.policy(for: $0.media) == .ask }
+            if !automatic.isEmpty { await remove(automatic) }
+            guard !ask.isEmpty else { return }
+            let bytes = TelegramDownloads.shared.episodeStorageBytes(ask, store: .shared)
+                + (await SubtitleRenditionCache.shared.storageBytes(contentIDs: Set(ask.map(\.contentID))))
+            guard token == generation else { return }
+            prompt = Prompt(requests: ask, bytes: bytes)
+        }
+    }
+    func choose(_ policy: WatchedCleanupPolicy?, delete: Bool, forTitle: Bool = false) {
+        guard let prompt else { return }; self.prompt = nil
+        if let policy { WatchedCleanupPreferences().set(policy, title: forTitle ? prompt.requests.first?.media : nil) }
+        if delete { Task { await remove(prompt.requests) } }
+    }
+    private func remove(_ requests: [PlaybackRequest]) async {
+        do {
+            for request in requests { try await TelegramDownloads.shared.deleteEpisodeArtifacts(request, store: .shared) }
+            await SubtitleRenditionCache.shared.remove(contentIDs: Set(requests.map(\.contentID)))
+        } catch { self.error = error.localizedDescription }
+    }
+}
+struct WatchedEpisodeCleanupPresenter: ViewModifier {
+    @Bindable var flow: WatchedEpisodeCleanupFlow
+    func body(content: Content) -> some View {
+        content.confirmationDialog("Delete episode files (\(flow.prompt?.size ?? ""))?", isPresented: Binding(get: { flow.prompt != nil }, set: { if !$0 { flow.prompt = nil } }), titleVisibility: .visible) {
+            Button("Yes", role: .destructive) { flow.choose(nil, delete: true) }
+            Button("Always yes", role: .destructive) { flow.choose(.always, delete: true) }
+            Button("Always yes for this title", role: .destructive) { flow.choose(.always, delete: true, forTitle: true) }
+            Button("No") { flow.choose(nil, delete: false) }
+            Button("Never") { flow.choose(.never, delete: false) }
+        } message: { Text("Removes cached video, downloads, episode artwork and cached subtitles. The episode stays marked as watched. You can change this in Settings → Cache & Storage.") }
+        .alert("Could not remove episode files", isPresented: Binding(get: { flow.error != nil }, set: { if !$0 { flow.error = nil } })) { Button("OK") { flow.error = nil } } message: { Text(flow.error ?? "") }
+    }
+}
+struct WatchedCleanupSettings: View {
+    @AppStorage(WatchedCleanupPreferences.globalKey) private var policy = WatchedCleanupPolicy.ask.rawValue
+    @State private var revision = 0
+    private var rules: [(String, String, String)] {
+        let defaults = UserDefaults.standard
+        let rules = defaults.dictionary(forKey: WatchedCleanupPreferences.titlesKey) as? [String: String] ?? [:]
+        let names = defaults.dictionary(forKey: WatchedCleanupPreferences.namesKey) as? [String: String] ?? [:]
+        return rules.keys.sorted().map { ($0, names[$0] ?? $0, rules[$0] ?? "") }
+    }
+    var body: some View {
+        Section {
+            Picker("After marking watched", selection: $policy) {
+                ForEach(WatchedCleanupPolicy.allCases) { Text($0.title).tag($0.rawValue) }
+            }.accessibilityIdentifier("settings.watchedCleanup")
+            ForEach(rules, id: \.0) { id, name, value in
+                Picker(name, selection: Binding(get: { value }, set: { newValue in
+                    var values = UserDefaults.standard.dictionary(forKey: WatchedCleanupPreferences.titlesKey) as? [String: String] ?? [:]
+                    values[id] = newValue.isEmpty ? nil : newValue
+                    UserDefaults.standard.set(values, forKey: WatchedCleanupPreferences.titlesKey); revision += 1
+                })) {
+                    Text("Use default").tag("")
+                    ForEach(WatchedCleanupPolicy.allCases) { Text($0.title).tag($0.rawValue) }
+                }
+            }
+        } header: { Text("Watched episode files") } footer: { Text("Choose whether manually marking an episode as watched also removes its local files. Title rules override the default.") }
+        .id(revision)
+    }
+}
+
+#if DEBUG
+struct WatchedCleanupFixtureHost: View {
+    @EnvironmentObject private var library: LibraryStore
+    @State private var flow = WatchedEpisodeCleanupFlow()
+    @State private var prepared = false
+    private let request: PlaybackRequest
+    init() {
+        let show = MediaItem(id: "watched-cleanup-fixture", providerID: "tmdb", kind: .series, title: "Cleanup Fixture")
+        let request = PlaybackRequest(media: show, episode: .manual(show: show, season: 1, episode: 1))
+        self.request = request
+    }
+    private func prepare() {
+        guard !prepared else { return }; prepared = true
+        let show = request.media
+        WatchedCleanupPreferences().set(.ask)
+        UserDefaults.standard.removeObject(forKey: WatchedCleanupPreferences.titlesKey)
+        let filename = "watched-cleanup-fixture.mp4"
+        try? FileManager.default.createDirectory(at: TelegramSavedDownload.directory, withIntermediateDirectories: true)
+        try? Data(repeating: 1, count: 8192).write(to: TelegramSavedDownload.directory.appending(path: filename))
+        let media = TelegramMedia(chatID: 0, messageID: 8881, fileID: nil, name: filename, caption: "Fixture", date: .now, size: 8192, duration: 100, mimeType: "video/mp4", thumbnailFileID: nil, kind: .video, remoteURL: nil)
+        TelegramDownloads.shared.saved.removeAll { $0.matches(request) }
+        TelegramDownloads.shared.saved.append(TelegramSavedDownload(media: media, filename: filename, savedAt: .now, catalogMedia: show, catalogEpisode: request.episode))
+    }
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 24) {
+                Button("Mark as Watched") { library.markWatched(request: request); flow.offer([request]) }.disabled(!prepared)
+                Text(library.isWatched(request.episode!, in: request.media) ? "Watched" : "Unwatched")
+                Text(TelegramDownloads.shared.saved.contains { $0.matches(request) } ? "Files present" : "Files removed")
+                NavigationLink("Cleanup settings") { CacheSettingsView() }
+            }.navigationTitle("Cleanup fixture")
+                .modifier(WatchedEpisodeCleanupPresenter(flow: flow))
+        }.task { prepare() }
+    }
+}
+#endif

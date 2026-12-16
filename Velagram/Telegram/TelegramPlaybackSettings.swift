@@ -92,7 +92,8 @@ struct TelegramPlaybackSettings: View {
                 }
                 Section("Playback") {
                     DoubleTapSkipSettings()
-                    Picker("Speed", selection: Binding(get: { session.rate }, set: { session.setRate($0) })) {
+                    AutoIntroSkipSettings()
+                    Picker("Speed", selection: Binding(get: { session.requestedRate }, set: { session.setRate($0) })) {
                         ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2], id: \.self) { Text(String(format: "%.2g×", $0)).tag($0) }
                     }
                     Toggle("Fill screen", isOn: $session.fitToFill)

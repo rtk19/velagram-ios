@@ -33,11 +33,15 @@ final class TDLibTransport: TelegramTransport, @unchecked Sendable {
         guard shouldStart else { return }
         DispatchQueue(label: "Velagram.Telegram.receive", qos: .userInitiated).async { [self] in
             while !isClosed {
-                guard let pointer = td_receive(0.5) else { continue }
-                let data = Data(String(cString: pointer).utf8)
-                guard let response = try? JSONDecoder().decode(TelegramJSON.self, from: data),
-                      response["@client_id"].int64 == Int64(currentClientID) else { continue }
-                deliver(response)
+                // This dispatch block lives for the entire session. Drain
+                // Foundation temporaries per response, rather than at exit.
+                autoreleasepool {
+                    guard let pointer = td_receive(0.5) else { return }
+                    let data = Data(String(cString: pointer).utf8)
+                    guard let response = try? JSONDecoder().decode(TelegramJSON.self, from: data),
+                          response["@client_id"].int64 == Int64(currentClientID) else { return }
+                    deliver(response)
+                }
             }
             continuation.finish()
             receiverGroup.leave()

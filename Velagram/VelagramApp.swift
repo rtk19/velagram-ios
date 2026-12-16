@@ -57,6 +57,10 @@ final class AppOrientationController {
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        DownloadActivityController.shared.register()
+        return true
+    }
     func application(
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
@@ -69,13 +73,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct VelagramApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var environment = AppEnvironment()
+    @State private var showActivityDownloads = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             Group {
                 #if DEBUG
-                if ProcessInfo.processInfo.environment["VELAGRAM_REAL_CATCHUP_UI"] == "1" { RealCatchupTestHost() }
+                if ProcessInfo.processInfo.environment["VELAGRAM_WATCHED_CLEANUP_FIXTURE"] == "1" { WatchedCleanupFixtureHost() }
+                else if ProcessInfo.processInfo.environment["VELAGRAM_SCANNER_EPISODE_FIXTURE"] == "1" { ScannerEpisodeFixtureHost() }
+                else if ProcessInfo.processInfo.environment["VELAGRAM_DOWNLOAD_ACTIVITY_PREVIEW"] == "1" { DownloadActivityPreviewHost() }
+                else if ProcessInfo.processInfo.environment["VELAGRAM_REAL_CATCHUP_UI"] == "1" { RealCatchupTestHost() }
                 else if ProcessInfo.processInfo.environment["VELAGRAM_OFFLINE_LIBRARY_FIXTURE"] == "1" { OfflineLibraryTestHost() }
                 else if ProcessInfo.processInfo.environment["VELAGRAM_IPTV_GUIDE_FIXTURE"] == "1" || ProcessInfo.processInfo.environment["VELAGRAM_IPTV_CATEGORY_FIXTURE"] == "1" { IPTVGuideTestHost() }
                 else if ProcessInfo.processInfo.environment["VELAGRAM_BASELINE_KIND"] != nil { PlaybackBaseline() }
@@ -92,7 +100,18 @@ struct VelagramApp: App {
                 .environmentObject(environment.library)
                 .environmentObject(environment.sourceLookup)
                 .preferredColorScheme(.dark)
+                .onOpenURL { url in
+                    if url.scheme == "velagram", url.host == "downloads" { showActivityDownloads = true }
+                }
+                .sheet(isPresented: $showActivityDownloads) {
+                    NavigationStack {
+                        DownloadsView(store: TelegramStore.shared)
+                            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showActivityDownloads = false } } }
+                    }.environmentObject(environment)
+                }
                 .onChange(of: scenePhase) { _, phase in
+                    DownloadActivityController.shared.sceneChanged(phase)
+                    if phase == .background { TelegramDownloads.shared.flushPartialState() }
                     if phase == .active, TelegramStore.shared.ready { Task { await CacheManager.shared.maintain(transport: TelegramStore.shared.transport) } }
                 }
         }

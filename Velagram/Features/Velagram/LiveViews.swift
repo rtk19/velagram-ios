@@ -366,6 +366,8 @@ struct PlaylistImportView: View {
     @State private var username = ""
     @State private var password = ""
     @State private var picking = false
+    @State private var preparing = false
+    @State private var setup: IPTVSetupDraft?
     var body: some View {
         Form {
             IPTVLoadingStatus()
@@ -377,16 +379,25 @@ struct PlaylistImportView: View {
                     SecureField("Password", text: $password)
                 }
                 Button {
-                    Task {
+                    preparing = true
+                    Task { @MainActor in
+                        defer { preparing = false }
                         do {
                             let base = try VelagramHTTP.url(address)
                             if mode == "Xtream" {
-                                await store.importXtream(server: base, username: username, password: password)
-                            } else { await store.importPlaylist(base) }
+                                setup = try await store.prepareXtreamSetup(server: base, username: username, password: password)
+                            } else {
+                                let data = try await VelagramHTTP().data(base)
+                                guard let text = String(data: data, encoding: .utf8) else { throw VelagramNetworkError.invalidResponse }
+                                let parsed = await Task.detached(priority: .userInitiated) { PlaylistParser.parse(text, relativeTo: base) }.value
+                                guard !parsed.channels.isEmpty else { throw VelagramNetworkError.emptyPlaylist }
+                                setup = .playlist(parsed)
+                            }
                         } catch { store.notice = error.localizedDescription }
                     }
-                } label: { if store.busy { ProgressView() } else { Label("Connect", systemImage: "link") } }.disabled(store.busy || address.isEmpty)
-                Button("Import M3U file") { picking = true }
+                } label: { if preparing { ProgressView("Loading categories…") } else { Label("Continue to setup", systemImage: "arrow.right") } }
+                    .disabled(store.busy || preparing || address.isEmpty || (mode == "Xtream" && (username.isEmpty || password.isEmpty)))
+                Button("Import M3U file") { picking = true }.disabled(preparing || store.busy)
             } footer: { Text("Live channels and on-demand movies/episodes are merged with your library and included in source searches. HTTP and HTTPS addresses are supported. Reimporting updates existing streams without duplicating them.") }
             if !store.iptvAccounts.isEmpty {
                 Section("Connected accounts") {
@@ -406,14 +417,116 @@ struct PlaylistImportView: View {
                 }
             }
         }
+        .sheet(item: $setup) { draft in NavigationStack { IPTVSetupWizard(draft: draft, store: store) } }
         .navigationTitle("Add channels")
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.persist(); dismiss() } } }
         .alert("Velagram", isPresented: Binding(get: { store.notice != nil }, set: { if !$0 { store.notice = nil } })) { Button("OK") { store.notice = nil } } message: { Text(store.notice ?? "") }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item]) { result in
-            do {
-                let url = try result.get(); let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-                try store.importText(String(contentsOf: url, encoding: .utf8))
-            } catch { store.notice = error.localizedDescription }
+            preparing = true
+            Task { @MainActor in
+                defer { preparing = false }
+                do {
+                    let url = try result.get()
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    let parsed = try await Task.detached(priority: .userInitiated) {
+                        PlaylistParser.parse(try String(contentsOf: url, encoding: .utf8), relativeTo: url)
+                    }.value
+                    guard !parsed.channels.isEmpty else { throw VelagramNetworkError.emptyPlaylist }
+                    setup = .playlist(parsed)
+                } catch { store.notice = error.localizedDescription }
+            }
+        }
+    }
+}
+
+struct IPTVSetupWizard: View {
+    let draft: IPTVSetupDraft
+    let store: VelagramStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var categories: [IPTVSetupCategory]
+    @State private var included: Set<String>
+    @State private var query = ""
+    @State private var reviewing = false
+    @State private var importing = false
+    @State private var failure: String?
+    init(draft: IPTVSetupDraft, store: VelagramStore) {
+        self.draft = draft; self.store = store
+        _categories = State(initialValue: draft.categories)
+        let selected = draft.categories.filter { category in
+            if let prior = draft.account?.categorySelection { return (prior[category.kind] ?? []).contains(category.categoryID) }
+            return !store.hiddenCategories.contains(category.name)
+        }
+        _included = State(initialValue: Set(selected.map(\.id)))
+    }
+    private var matching: [IPTVSetupCategory] {
+        categories.filter { query.isEmpty || $0.name.localizedStandardContains(query) || $0.kind.localizedStandardContains(query) }
+    }
+    var body: some View {
+        List {
+            Section {
+                Text(reviewing ? "2 of 2 · Review" : "1 of 2 · Choose and arrange").font(.subheadline).foregroundStyle(.secondary)
+                Text("\(included.count) of \(categories.count) categories selected")
+                if !reviewing {
+                    Text("Only selected categories will be added. Drag the handles to set their order.").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Select all") { included.formUnion(matching.map(\.id)) }
+                        Spacer()
+                        Button("Select none") { included.subtract(matching.map(\.id)) }
+                    }.buttonStyle(.borderless)
+                } else {
+                    Text(draft.playlist == nil ? "Only selected category catalogs will be requested from the server. Your choices are also used on refresh." : "Only channels in your selected categories will be saved to the library.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("Categories") {
+                ForEach(reviewing ? categories.filter { included.contains($0.id) } : matching) { category in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(category.name)
+                            Text(category.kind).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !reviewing {
+                            Toggle(category.name, isOn: Binding(get: { included.contains(category.id) }, set: {
+                                if $0 { included.insert(category.id) } else { included.remove(category.id) }
+                            })).labelsHidden()
+                        }
+                    }.moveDisabled(reviewing || !query.isEmpty)
+                }.onMove { offsets, destination in categories.move(fromOffsets: offsets, toOffset: destination) }
+            }
+            Section {
+                if let failure { Text(failure).foregroundStyle(.orange) }
+                if importing { ProgressView(store.importStatus ?? "Importing selected categories…") }
+                Button(reviewing ? "Import selected categories" : "Review selection") {
+                    if reviewing { commit() } else { query = ""; reviewing = true }
+                }.disabled(included.isEmpty || importing || store.busy)
+                    .accessibilityIdentifier("iptv.setup.continue")
+                if reviewing { Button("Back to categories") { reviewing = false }.disabled(importing) }
+            }
+        }
+        .environment(\.editMode, .constant(reviewing ? .inactive : .active))
+        .searchable(text: $query, prompt: "Find categories")
+        .navigationTitle("IPTV setup").navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(importing) } }
+        .interactiveDismissDisabled(importing)
+    }
+    private func commit() {
+        importing = true
+        Task { @MainActor in
+            defer { importing = false }
+            let ordered = categories.filter { included.contains($0.id) }.map(\.name)
+            if let parsed = draft.playlist {
+                do {
+                    try store.importPlaylistSelection(parsed, included: Set(ordered), order: ordered)
+                    dismiss()
+                } catch { failure = error.localizedDescription }
+            } else if let account = draft.account, let login = draft.credentials {
+                let success = await store.importXtream(server: account.server, username: login.username, password: login.password,
+                                                       selection: draft.selection(included), categoryOrder: ordered)
+                if success { dismiss() }
+                else { failure = store.importSummary ?? "Could not import selected categories." }
+            }
         }
     }
 }

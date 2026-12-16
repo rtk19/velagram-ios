@@ -8,7 +8,7 @@ struct VelagramProfile: Identifiable, Codable, Hashable {
     var symbol: String = "person.crop.circle.fill"
 }
 
-struct DirectProgress: Codable {
+struct DirectProgress: Codable, Sendable {
     var position: Double
     var duration: Double
     var updated: Date
@@ -39,6 +39,7 @@ struct DirectProgress: Codable {
     var favoriteCategories: Set<String> = []
     var hiddenCategories: Set<String> = [] { didSet { invalidateLiveLineup() } }
     var hiddenChannelIDs: Set<String> = [] { didSet { invalidateLiveLineup() } }
+    var categoryOrder: [String] = []
     var channelOrder: [String] = [] { didSet { invalidateLiveLineup() } }
     var profiles: [VelagramProfile] = []
     var activeProfile: UUID?
@@ -75,6 +76,10 @@ struct DirectProgress: Codable {
         sourceIndexBuildCount += 1
         return index
     }
+    @ObservationIgnored private var profileProgressSnapshots: [String: [String: DirectProgress]] = [:]
+    private let progressWriter = PlaybackProgressWriter()
+    func flushPlaybackProgress() async { await progressWriter.flush() }
+
     private let defaults: UserDefaults
     private var prefix: String { "velagram.profile.\(activeProfile?.uuidString ?? "default")." }
 
@@ -88,6 +93,7 @@ struct DirectProgress: Codable {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
     }
     func restorePreferences() {
+        profileProgressSnapshots.removeAll()
         profiles = Self.read([VelagramProfile].self, key: "velagram.profiles", defaults: defaults) ?? [VelagramProfile(name: "Me")]
         activeProfile = defaults.string(forKey: "velagram.activeProfile").flatMap(UUID.init(uuidString:)) ?? profiles.first?.id
         reload()
@@ -101,12 +107,13 @@ struct DirectProgress: Codable {
         channels = Self.read([LiveChannel].self, key: prefix + "channels", defaults: defaults) ?? []
         servers = Self.read([MediaServer].self, key: prefix + "servers", defaults: defaults) ?? []
         favoriteCategories = Set(Self.read([String].self, key: prefix + "favoriteCategories", defaults: defaults) ?? [])
+        categoryOrder = Self.read([String].self, key: prefix + "categoryOrder", defaults: defaults) ?? []
         hiddenCategories = Set(Self.read([String].self, key: prefix + "hiddenCategories", defaults: defaults) ?? [])
         hiddenChannelIDs = Set(Self.read([String].self, key: prefix + "hiddenChannelIDs", defaults: defaults) ?? [])
         channelOrder = Self.read([String].self, key: prefix + "channelOrder", defaults: defaults) ?? []
         favorites = Set(Self.read([String].self, key: prefix + "favorites", defaults: defaults) ?? [])
         recent = Self.read([LiveChannel].self, key: prefix + "recent", defaults: defaults) ?? []
-        progress = Self.read([String: DirectProgress].self, key: prefix + "progress", defaults: defaults) ?? [:]
+        progress = profileProgressSnapshots[prefix + "progress"] ?? Self.read([String: DirectProgress].self, key: prefix + "progress", defaults: defaults) ?? [:]
         guideURL = defaults.string(forKey: prefix + "guideURL") ?? ""
         for index in recent.indices where recent[index].group == "Files" {
             let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "Velagram/Files")
@@ -125,9 +132,10 @@ struct DirectProgress: Codable {
         save(Array(favoriteCategories), key: prefix + "favoriteCategories")
         save(Array(hiddenChannelIDs), key: prefix + "hiddenChannelIDs")
         save(channelOrder, key: prefix + "channelOrder")
+        save(categoryOrder, key: prefix + "categoryOrder")
         save(Array(hiddenCategories), key: prefix + "hiddenCategories")
         save(Array(favorites), key: prefix + "favorites"); save(recent, key: prefix + "recent")
-        save(progress, key: prefix + "progress"); save(profiles, key: "velagram.profiles")
+        savePlaybackProgress(); save(profiles, key: "velagram.profiles")
         defaults.set(activeProfile?.uuidString, forKey: "velagram.activeProfile")
         defaults.set(guideURL, forKey: prefix + "guideURL")
     }
@@ -205,6 +213,9 @@ struct DirectProgress: Codable {
     func sortedCategories(_ categories: Set<String>) -> [String] {
         categories.filter { !hiddenCategories.contains($0) }.sorted {
             if favoriteCategories.contains($0) != favoriteCategories.contains($1) { return favoriteCategories.contains($0) }
+            let left = categoryOrder.firstIndex(of: $0) ?? Int.max
+            let right = categoryOrder.firstIndex(of: $1) ?? Int.max
+            if left != right { return left < right }
             return $0.localizedStandardCompare($1) == .orderedAscending
         }
     }
@@ -244,9 +255,15 @@ struct DirectProgress: Codable {
         progress.removeValue(forKey: channel.id)
         persist()
     }
+    private func savePlaybackProgress() {
+        // Capture the profile key and immutable snapshot before leaving the actor.
+        profileProgressSnapshots[prefix + "progress"] = progress
+        progressWriter.write(progress, defaults: defaults, key: prefix + "progress")
+    }
     func saveProgress(_ id: String, position: Double, duration: Double) {
         guard position.isFinite, duration.isFinite, duration > 0, position >= 0 else { return }
-        progress[id] = DirectProgress(position: position, duration: duration, updated: .now); persist()
+        progress[id] = DirectProgress(position: position, duration: duration, updated: .now)
+        savePlaybackProgress()
     }
     func importPlaylist(_ url: URL) async {
         guard !busy else { return }
@@ -261,12 +278,46 @@ struct DirectProgress: Codable {
     }
     func importText(_ text: String, base: URL? = nil) throws {
         let parsed = PlaylistParser.parse(text, relativeTo: base)
-        guard !parsed.channels.isEmpty else { throw VelagramNetworkError.emptyPlaylist }
+        try importPlaylistSelection(parsed)
+    }
+    func importPlaylistSelection(_ parsed: PlaylistImport, included: Set<String>? = nil, order: [String] = []) throws {
+        let selected = parsed.channels.filter { included?.contains($0.group) ?? true }
+        guard !selected.isEmpty else { throw VelagramNetworkError.emptyPlaylist }
         var existing = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        for channel in parsed.channels { existing[channel.id] = channel }
+        for channel in selected { existing[channel.id] = channel }
+        if let included { hiddenCategories.subtract(included) }
+        applyCategorySetupOrder(order)
         channels = existing.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         if let guide = parsed.guideURL { guideURL = guide.absoluteString }
-        persist(); notice = "Imported \(parsed.channels.count) channels."
+        persist(); notice = "Imported \(selected.count) channels."
+    }
+    func applyCategorySetupOrder(_ order: [String]) {
+        var seen = Set<String>()
+        categoryOrder = (order + categoryOrder).filter { seen.insert($0).inserted }
+    }
+    func prepareXtreamSetup(server input: URL, username: String, password: String) async throws -> IPTVSetupDraft {
+        let profile = activeProfile
+        let server = Self.xtreamBase(input)
+        let existing = iptvAccounts.first { $0.server == server && ServerTokenStore.load($0.id).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONDecoder().decode(IPTVCredentials.self, from: $0) }?.username == username }
+        let account = existing ?? IPTVAccount(id: UUID(), server: server, name: server.host ?? "Xtream")
+        let login = IPTVCredentials(username: username, password: password)
+        let client = IPTVOnDemandClient(account: account, credentials: login)
+        var categories: [IPTVSetupCategory] = []
+        for (kind, action) in [("Live TV", "get_live_categories"), ("Movies", "get_vod_categories"), ("Series", "get_series_categories")] {
+            try Task.checkCancellation()
+            let groups = try await client.categories(action)
+            categories += groups.map { IPTVSetupCategory(id: kind + ":" + $0.key, kind: kind, categoryID: $0.key, name: $0.value) }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        guard activeProfile == profile, !Task.isCancelled else { throw CancellationError() }
+        guard !categories.isEmpty else { throw VelagramNetworkError.emptyPlaylist }
+        return IPTVSetupDraft(account: account, credentials: login, categories: categories)
+    }
+    private static func xtreamBase(_ input: URL) -> URL {
+        var components = URLComponents(url: input, resolvingAgainstBaseURL: false)!
+        components.query = nil; components.fragment = nil
+        if ["get.php", "player_api.php", "xmltv.php"].contains(input.lastPathComponent.lowercased()) { components.path = input.deletingLastPathComponent().path }
+        return components.url!
     }
     func mediaServerProviders() -> [any PlaybackProvider] {
         servers.compactMap { server in
@@ -278,7 +329,7 @@ struct DirectProgress: Codable {
         let logins = iptvAccounts.reduce(into: [UUID: IPTVCredentials]()) { values, account in
             if let token = ServerTokenStore.load(account.id), let data = token.data(using: .utf8), let login = try? JSONDecoder().decode(IPTVCredentials.self, from: data) { values[account.id] = login }
         }
-        return IPTVPlaybackProvider(entries: visibleChannels, accounts: iptvAccounts, series: visibleSeries, credentials: logins, programs: programs)
+        return IPTVPlaybackProvider(entries: visibleChannels.filter { $0.contentKind == "movie" || $0.contentKind == "episode" }, accounts: iptvAccounts, series: visibleSeries, credentials: logins)
     }
     func refreshIPTVAccounts() async {
         let accounts = iptvProvider()
@@ -289,19 +340,18 @@ struct DirectProgress: Codable {
             }
         }
     }
-    func importXtream(server inputServer: URL, username: String, password: String) async {
-        var components = URLComponents(url: inputServer, resolvingAgainstBaseURL: false)!
-        components.query = nil; components.fragment = nil
-        if ["get.php", "player_api.php", "xmltv.php"].contains(inputServer.lastPathComponent.lowercased()) {
-            components.path = inputServer.deletingLastPathComponent().path
-        }
-        let server = components.url!
-        guard !busy else { return }
+    @discardableResult
+    func importXtream(server inputServer: URL, username: String, password: String,
+                      selection: [String: [String]]? = nil, categoryOrder setupOrder: [String] = []) async -> Bool {
+        let server = Self.xtreamBase(inputServer)
+        guard !busy else { return false }
         busy = true; importSummary = nil
         defer { busy = false; importStatus = nil }
         let profile = activeProfile
-        let account = iptvAccounts.first { $0.server == server && ServerTokenStore.load($0.id).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONDecoder().decode(IPTVCredentials.self, from: $0) }?.username == username }
+        var account = iptvAccounts.first { $0.server == server && ServerTokenStore.load($0.id).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONDecoder().decode(IPTVCredentials.self, from: $0) }?.username == username }
             ?? IPTVAccount(id: UUID(), server: server, name: server.host ?? "Xtream")
+        if let selection { account.categorySelection = selection }
+        let excluded = hiddenCategories.subtracting(selection == nil ? [] : setupOrder)
         let login = IPTVCredentials(username: username, password: password)
         let client = IPTVOnDemandClient(account: account, credentials: login)
         do {
@@ -309,47 +359,66 @@ struct DirectProgress: Codable {
             var incomplete = false
             var imported = false
             importStatus = "Loading live channels and categories…"
-            do {
-                let live = try await client.liveChannels(excluding: hiddenCategories)
-                guard activeProfile == profile else { return }
-                guard !live.isEmpty || !hiddenCategories.isEmpty else { throw VelagramNetworkError.emptyPlaylist }
-                channels.removeAll {
-                    ($0.accountID == account.id && $0.contentKind == nil && !hiddenCategories.contains($0.group)) ||
-                    ($0.url.host == server.host && ["get.php", "player_api.php", "xmltv.php"].contains($0.url.lastPathComponent.lowercased()))
-                }
-                if !iptvAccounts.contains(where: { $0.id == account.id }) { iptvAccounts.append(account) }
-                mergeChannels(live)
-                imported = true
-            } catch { incomplete = true }
-            guard activeProfile == profile, !Task.isCancelled else { return }
+            if account.categorySelection == nil || !(account.categorySelection?["Live TV"] ?? []).isEmpty {
+                do {
+                    let live = try await client.liveChannels(excluding: excluded)
+                    guard activeProfile == profile else { return false }
+                    guard !live.isEmpty || !hiddenCategories.isEmpty || account.categorySelection != nil else { throw VelagramNetworkError.emptyPlaylist }
+                    channels.removeAll {
+                        ($0.accountID == account.id && $0.contentKind == nil && (selection != nil || !hiddenCategories.contains($0.group))) ||
+                        ($0.url.host == server.host && ["get.php", "player_api.php", "xmltv.php"].contains($0.url.lastPathComponent.lowercased()))
+                    }
+                    if !iptvAccounts.contains(where: { $0.id == account.id }) { iptvAccounts.append(account) }
+                    mergeChannels(live)
+                    imported = true
+                } catch { incomplete = true }
+            }
+            guard activeProfile == profile, !Task.isCancelled else { return false }
             guideURL = XtreamClient.guide(server: server, username: username, password: password).absoluteString
             importStatus = "Loading movies… Live channels are ready to browse. Search results will expand as titles arrive."
-            do {
-                let movies = try await client.movies(excluding: hiddenCategories)
-                guard activeProfile == profile else { return }
-                imported = true
-                var known = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-                for movie in movies { known[movie.id] = movie }
-                channels = known.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                persist()
-            } catch { incomplete = true }
-            guard activeProfile == profile, !Task.isCancelled else { return }
+            if account.categorySelection == nil || !(account.categorySelection?["Movies"] ?? []).isEmpty {
+                do {
+                    let movies = try await client.movies(excluding: excluded)
+                    guard activeProfile == profile else { return false }
+                    imported = true
+                    if selection != nil { channels.removeAll { $0.accountID == account.id && $0.contentKind == "movie" } }
+                    var known = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+                    for movie in movies { known[movie.id] = movie }
+                    channels = known.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                    persist()
+                } catch { incomplete = true }
+            }
+            guard activeProfile == profile, !Task.isCancelled else { return false }
             importStatus = "Loading series… Movies are available in the library and scanner."
-            do { let shows = try await client.series(excluding: hiddenCategories); guard activeProfile == profile else { return }; imported = true; iptvSeries.removeAll { $0.accountID == account.id && !hiddenCategories.contains($0.group ?? "Series") }; iptvSeries += shows }
-            catch { incomplete = true }
-            guard activeProfile == profile else { return }
+            if account.categorySelection == nil || !(account.categorySelection?["Series"] ?? []).isEmpty {
+                do { let shows = try await client.series(excluding: excluded); guard activeProfile == profile else { return false }; imported = true; iptvSeries.removeAll { $0.accountID == account.id && (selection != nil || !hiddenCategories.contains($0.group ?? "Series")) }; iptvSeries += shows }
+                catch { incomplete = true }
+            }
+            guard activeProfile == profile else { return false }
             guard imported else { throw VelagramNetworkError.invalidResponse }
-            if !iptvAccounts.contains(where: { $0.id == account.id }) { iptvAccounts.append(account) }
+            if let index = iptvAccounts.firstIndex(where: { $0.id == account.id }) { iptvAccounts[index] = account }
+            else { iptvAccounts.append(account) }
+            if let selection {
+                hiddenCategories.subtract(setupOrder)
+                if (selection["Live TV"] ?? []).isEmpty { channels.removeAll { $0.accountID == account.id && $0.contentKind == nil } }
+                if (selection["Movies"] ?? []).isEmpty { channels.removeAll { $0.accountID == account.id && $0.contentKind == "movie" } }
+                if (selection["Series"] ?? []).isEmpty { iptvSeries.removeAll { $0.accountID == account.id } }
+            }
+            applyCategorySetupOrder(setupOrder)
             persist()
-            importStatus = "Loading XMLTV program guide…"
-            await refreshGuide()
-            guard activeProfile == profile, !Task.isCancelled else { return }
-            notice = incomplete ? "Connection partly loaded. Live TV, movies, or series could not be loaded; reconnect to retry." : "Connected live TV, movies, and series. On-demand titles are included in source scans."
+            if account.categorySelection == nil || !(account.categorySelection?["Live TV"] ?? []).isEmpty {
+                importStatus = "Loading XMLTV program guide…"
+                await refreshGuide()
+            }
+            guard activeProfile == profile, !Task.isCancelled else { return false }
+            notice = incomplete ? "Connection partly loaded. Live TV, movies, or series could not be loaded; reconnect to retry." : (account.categorySelection == nil ? "Connected live TV, movies, and series. On-demand titles are included in source scans." : "Imported selected IPTV categories. Refresh will keep this selection.")
             importSummary = notice
+            return true
         } catch { if !Task.isCancelled && activeProfile == profile {
             notice = "Could not connect to the IPTV server. Check the address and login."
             importSummary = notice
         } }
+        return false
     }
     private func mergeChannels(_ entries: [LiveChannel]) {
         var known = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
@@ -367,7 +436,10 @@ struct DirectProgress: Codable {
             let data = try await VelagramHTTP().data(VelagramHTTP.url(address))
             let visibleIDs = Set(liveChannels.compactMap(\.guideID))
             let excluded = Set(channels.filter { hiddenCategories.contains($0.group) }.compactMap(\.guideID)).subtracting(visibleIDs)
-            let parsed = try await Task.detached(priority: .utility) { try XMLTVParser.parse(data, excludingChannelIDs: excluded) }.value
+            let included: Set<String>? = iptvAccounts.contains(where: { $0.categorySelection != nil }) ? visibleIDs : nil
+            let parsed = try await Task.detached(priority: .utility) {
+                try XMLTVParser.parse(data, excludingChannelIDs: excluded, includingChannelIDs: included)
+            }.value
             guard profile == activeProfile, address == guideURL else { return }
             let previous = programs
             let channels = liveChannels

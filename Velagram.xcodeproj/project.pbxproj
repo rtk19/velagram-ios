@@ -17,6 +17,7 @@
 		0B4AC80B4A37DD5F1B2EDADD /* kan.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 6673E94B98AC31F12CC2C9E8 /* kan.jpg */; };
 		0D44497E256DB1D6FC515AE6 /* savri.jpg in Resources */ = {isa = PBXBuildFile; fileRef = DA38C57386BF422BB28B59EB /* savri.jpg */; };
 		0D8ADEA6C1FB548860A2C136 /* TelegramDownloads.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9977FC614C46B25131B86F7A /* TelegramDownloads.swift */; };
+		0EFA0C169A2153E69A4277FE /* DownloadActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C35E8303D0CA56A25D82B6F /* DownloadActivityViews.swift */; };
 		0F83D965B240CA3369810632 /* kan-international.jpg in Resources */ = {isa = PBXBuildFile; fileRef = E255E83CF900A1D76966A3C3 /* kan-international.jpg */; };
 		11D0C43F8725007661534F3B /* mako.png in Resources */ = {isa = PBXBuildFile; fileRef = 2ACF0463FC3A0CA9C8241590 /* mako.png */; };
 		11E2271DA4A9A69F40818E0F /* AnimeStreamResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0864D2D44E944ED24E4A1816 /* AnimeStreamResolver.swift */; };
@@ -26,6 +27,8 @@
 		1564F9519013D1D0869FFC33 /* kolbarama.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 2CAD50B45D3F194AE9AA3045 /* kolbarama.jpg */; };
 		16DF08F39FC332E8A60EF4AF /* CacheManagementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 563CB100E597999FB8912ADD /* CacheManagementTests.swift */; };
 		1894680B16FB7CB85C7C70E9 /* TelegramInteraction.mkv in Resources */ = {isa = PBXBuildFile; fileRef = 839DE76FFEE68E9A8E61188E /* TelegramInteraction.mkv */; };
+		1A2004441836FEBAD9EFF062 /* DownloadActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C35E8303D0CA56A25D82B6F /* DownloadActivityViews.swift */; };
+		1B4D0077A51D17B5E0092416 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 686269D4858F8D1BD8330762 /* Foundation.framework */; };
 		1CCD28AD48915EDD7658038E /* ThirdPartyNotices.txt in Resources */ = {isa = PBXBuildFile; fileRef = D09CCE1D7B84DF1D53CE7C9E /* ThirdPartyNotices.txt */; };
 		1CEA9CA82075B58383D42506 /* HTMLPayloadParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = E827C8CA366386D35D4E6AE2 /* HTMLPayloadParser.swift */; };
 		230FB1E08ABBAD99B0BC0E3F /* GoogleCastDynamic in Frameworks */ = {isa = PBXBuildFile; productRef = 43B06F223624A6D45DA56964 /* GoogleCastDynamic */; };
@@ -55,8 +58,10 @@
 		451A27FE218026CD9B23D24A /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4C92688F0CA8A5A02D1B647 /* Views.swift */; };
 		48C9DDD966684DD4B630EEAE /* 91fm.jpg in Resources */ = {isa = PBXBuildFile; fileRef = E9E04A1CA14656BD3196C692 /* 91fm.jpg */; };
 		4A35296BF9AC2DA93CB61A29 /* knesset.png in Resources */ = {isa = PBXBuildFile; fileRef = 5FBBD8DB3E11B9D6EB334120 /* knesset.png */; };
+		4A5B13737A4E49FC6780BE2C /* NativeInteraction.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = 556694216D0A6D75245518A8 /* NativeInteraction.mp4 */; };
 		4E27C36A56FF47E7C2FFD2BC /* ViewModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0632BA31D8F0BCC3D3C291E /* ViewModels.swift */; };
 		4E61296A354FB4A7D5584CEE /* CastHTTPRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = C25B304BB8EF74CCE7171712 /* CastHTTPRelay.swift */; };
+		500DA9D1EC94C4A544E6B8A5 /* DownloadActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6E3CF8C3A8E70E38DC80340 /* DownloadActivityController.swift */; };
 		512221F7778452EE03F037F6 /* 13reality.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 57F67D54FC3D763BED709B09 /* 13reality.jpg */; };
 		5253BDA00979ACE3BA339841 /* live-sport5.png in Resources */ = {isa = PBXBuildFile; fileRef = 4BFC80D2F815E87F81CC0CA0 /* live-sport5.png */; };
 		537C95D554A200902362D22F /* TelegramPlayerSurfaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5229C3583F49B0961834514B /* TelegramPlayerSurfaces.swift */; };
@@ -92,6 +97,7 @@
 		7E6ACD5754B25DD7DB8A959D /* MoreView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C34A9513263540B2AB5D6453 /* MoreView.swift */; };
 		7F621EFBD4FBCFC1D47970FE /* PlaybackDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BC610329E450E381B90DF8F /* PlaybackDiagnostics.swift */; };
 		80ABD6920E381F9E7B9A360E /* free_drama.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 88E739E30A94194D7AD2E462 /* free_drama.jpg */; };
+		8350415B08DD9D40F5372577 /* DownloadActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 914977FE9AFDF4C04B3A7B3C /* DownloadActivityAttributes.swift */; };
 		83D2720EA125EFD23A35ED7E /* 16tv.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 0C2859DF30606028ACD821D6 /* 16tv.jpg */; };
 		83D860B3B4AAA19013780F8D /* persian.png in Resources */ = {isa = PBXBuildFile; fileRef = F157587C8E4B978FA4DFCFA9 /* persian.png */; };
 		84D302D3610922CE584A140D /* kolplay.png in Resources */ = {isa = PBXBuildFile; fileRef = 751A11E436E1F85332E7B46E /* kolplay.png */; };
@@ -142,9 +148,11 @@
 		C3CCE754AA9CB1504834FEFE /* TelegramStreaming.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BB7433BBB77A4C0DB9E4C31 /* TelegramStreaming.swift */; };
 		C504432C51192EF4947A5A48 /* PlaybackProgressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 559E08E521A00D95D595B602 /* PlaybackProgressTests.swift */; };
 		C668484D91F047435551A6F5 /* PlayerSourceSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39D12A5C0A5939FE32EA7B14 /* PlayerSourceSwitchTests.swift */; };
+		C76E502A2BC46E9D1B994092 /* DownloadActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F27064C4C39559584725753 /* DownloadActivityWidget.swift */; };
 		C793C4A9C5B1F833B2C37BB6 /* 13.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 727BC0EFA77D4462EC7D9F31 /* 13.jpg */; };
 		C7BF8AEAD69EEFD562297608 /* hidabroot.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 6244EBBCC0C24EC50433CBEF /* hidabroot.jpg */; };
 		C89D48F18F177EBD69520BCE /* moreshet.png in Resources */ = {isa = PBXBuildFile; fileRef = 49D818CE75AB0931562C51FA /* moreshet.png */; };
+		CF449B6A7219A9FB939B6C39 /* VelagramDownloadActivity.appex in Embed Download Activity */ = {isa = PBXBuildFile; fileRef = CF0368A704CDB7EAACC45753 /* VelagramDownloadActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D11ADC977E0B650955DFFD08 /* ninja.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 0AAF2F22B84280CDE041C988 /* ninja.jpg */; };
 		D283492C9F83DCE1F37FEB11 /* docu.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 7F6832DF0FF3B9974E192DA3 /* docu.jpg */; };
 		D35DC37B261659C7649DFBCC /* TMDBClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21DCC1934D2B286D47A39DE2 /* TMDBClient.swift */; };
@@ -162,6 +170,7 @@
 		DBF4C6E8C22F68FCFEE18A70 /* TMDBClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5186BC2158CCB2942368EAB /* TMDBClientTests.swift */; };
 		DC4D13817955FD6A7458B40A /* bb.jpg in Resources */ = {isa = PBXBuildFile; fileRef = CA43CEA5DE2DF032C96546BB /* bb.jpg */; };
 		DEE14B43A74492952A163273 /* GoogleCastPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D8140E1544D0A1962D19ACF /* GoogleCastPlayback.swift */; };
+		E1773B818643A6EE6470E841 /* DownloadActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 914977FE9AFDF4C04B3A7B3C /* DownloadActivityAttributes.swift */; };
 		E1B651840FCD615B93EE1D68 /* free_music.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 7EC443F23A2A2F7AF788B1B2 /* free_music.jpg */; };
 		E22F979C0138578C67E45D19 /* TMDBCatalogMatcherTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BE04F81772EC067EA012CB2 /* TMDBCatalogMatcherTests.swift */; };
 		E27D6C2269403ADDB505D3AC /* SubtitlePipelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA8338972CF48762CA4B5B96 /* SubtitlePipelineTests.swift */; };
@@ -193,6 +202,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		0DE5D567E76EBA69F8F2002A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 775AC084093C6D364A23FAE2 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 833B6BD4C4CA12C9B86E6FB0;
+			remoteInfo = VelagramDownloadActivity;
+		};
 		DC35C38771C83E38F25ABA1D /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 775AC084093C6D364A23FAE2 /* Project object */;
@@ -209,6 +225,20 @@
 		};
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		CD77C326D0C9405F656B2F9B /* Embed Download Activity */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				CF449B6A7219A9FB939B6C39 /* VelagramDownloadActivity.appex in Embed Download Activity */,
+			);
+			name = "Embed Download Activity";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		05559BE76240D61CC231BD67 /* TelegramJSON.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramJSON.swift; sourceTree = "<group>"; };
 		068226E882FC818B7AD7F95C /* TelegramNativePlayback.mp4 */ = {isa = PBXFileReference; path = TelegramNativePlayback.mp4; sourceTree = "<group>"; };
@@ -224,15 +254,18 @@
 		0D17F5390C49D77FDE8DB411 /* TelegramLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramLibraryView.swift; sourceTree = "<group>"; };
 		0D8140E1544D0A1962D19ACF /* GoogleCastPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleCastPlayback.swift; sourceTree = "<group>"; };
 		0E3F419BC4BA91DFB6FA467A /* TelegramAuthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramAuthView.swift; sourceTree = "<group>"; };
+		0F27064C4C39559584725753 /* DownloadActivityWidget.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DownloadActivityWidget.swift; sourceTree = "<group>"; };
 		117F94A93114C0C51F582A5F /* 1015fm.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = 1015fm.jpg; sourceTree = "<group>"; };
 		143476DAA7A7D38A6F8983C9 /* live-music.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "live-music.jpg"; sourceTree = "<group>"; };
 		15E201BA91D7765E9135370E /* TelegramReleaseGrouping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramReleaseGrouping.swift; sourceTree = "<group>"; };
+		162D5B23BF05AE5A8EA1A43B /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		16DBB59676EB265F4435BBAE /* diki.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = diki.jpg; sourceTree = "<group>"; };
 		171C21DBA35AF93B69BDEF67 /* StreamingCommunityProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingCommunityProvider.swift; sourceTree = "<group>"; };
 		1928AA86A41A306147ADED50 /* i24news.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = i24news.png; sourceTree = "<group>"; };
 		19D4951606C4D547FEC9D9F4 /* live-keshet12.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "live-keshet12.png"; sourceTree = "<group>"; };
 		1AB1474DDA3C245F6E47BBE5 /* free_comedy.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = free_comedy.jpg; sourceTree = "<group>"; };
 		1BF65BED17702AE495CDEB69 /* 13nofesh.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = 13nofesh.jpg; sourceTree = "<group>"; };
+		1C35E8303D0CA56A25D82B6F /* DownloadActivityViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DownloadActivityViews.swift; sourceTree = "<group>"; };
 		1D10FF32DD839F0EEB2ED7F5 /* 97fm.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = 97fm.jpg; sourceTree = "<group>"; };
 		21DCC1934D2B286D47A39DE2 /* TMDBClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TMDBClient.swift; sourceTree = "<group>"; };
 		286ECA62940287DECD6C76BC /* nos.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = nos.png; sourceTree = "<group>"; };
@@ -258,8 +291,10 @@
 		5076F3D02B4B7C8F27F5330E /* vod.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = vod.jpg; sourceTree = "<group>"; };
 		5229C3583F49B0961834514B /* TelegramPlayerSurfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramPlayerSurfaces.swift; sourceTree = "<group>"; };
 		52AB137482258104E1737AF5 /* CastHTTPRelayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastHTTPRelayTests.swift; sourceTree = "<group>"; };
+		52CA4972C9A561FA21D05A6E /* DownloadActivity.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = DownloadActivity.entitlements; sourceTree = "<group>"; };
 		538F2DEC70D344C933690931 /* live-ch9.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "live-ch9.png"; sourceTree = "<group>"; };
 		54A910A650259E2C5C8BDD55 /* 1045fm.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = 1045fm.jpg; sourceTree = "<group>"; };
+		556694216D0A6D75245518A8 /* NativeInteraction.mp4 */ = {isa = PBXFileReference; path = NativeInteraction.mp4; sourceTree = "<group>"; };
 		559E08E521A00D95D595B602 /* PlaybackProgressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackProgressTests.swift; sourceTree = "<group>"; };
 		563CB100E597999FB8912ADD /* CacheManagementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CacheManagementTests.swift; sourceTree = "<group>"; };
 		5705B62A22B357D9A56E05BE /* oriental.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = oriental.png; sourceTree = "<group>"; };
@@ -274,6 +309,7 @@
 		6673E94B98AC31F12CC2C9E8 /* kan.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = kan.jpg; sourceTree = "<group>"; };
 		66FF824D1C27667CC5F2E085 /* 101fm.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = 101fm.png; sourceTree = "<group>"; };
 		67D4E1ACAF589C179411A96D /* ynet.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ynet.jpg; sourceTree = "<group>"; };
+		686269D4858F8D1BD8330762 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		6A06B67AEDB665AA59C999D6 /* lectures.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = lectures.jpg; sourceTree = "<group>"; };
 		6A4A1B35A2522818F51F017D /* PlayerSessionIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerSessionIntegrationTests.swift; sourceTree = "<group>"; };
 		6B1E1E3E9596453F14CBFE98 /* noshmim.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = noshmim.jpg; sourceTree = "<group>"; };
@@ -297,6 +333,7 @@
 		8B625459838CCD82FF776F26 /* 891fm.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = 891fm.png; sourceTree = "<group>"; };
 		8EE78D0A31854D65C494FDA8 /* makan.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = makan.png; sourceTree = "<group>"; };
 		8F94CC99BDE07DB642F13528 /* TelegramPlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramPlaybackTests.swift; sourceTree = "<group>"; };
+		914977FE9AFDF4C04B3A7B3C /* DownloadActivityAttributes.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DownloadActivityAttributes.swift; sourceTree = "<group>"; };
 		94775889EB145A15D7EC726C /* SubtitleCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleCache.swift; sourceTree = "<group>"; };
 		96815073A2565927D2B961D3 /* 9tv.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = 9tv.png; sourceTree = "<group>"; };
 		969409DF37459438DFCA91F3 /* PlaybackBaseline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackBaseline.swift; sourceTree = "<group>"; };
@@ -332,6 +369,7 @@
 		B24862120862131BB8B7E736 /* 24telad.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = 24telad.png; sourceTree = "<group>"; };
 		B46A1F2449E58ADB5602DF9E /* channels.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = channels.json; sourceTree = "<group>"; };
 		B4C92688F0CA8A5A02D1B647 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
+		B6E3CF8C3A8E70E38DC80340 /* DownloadActivityController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DownloadActivityController.swift; sourceTree = "<group>"; };
 		B7E95DBC15808B88F8B2E30A /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
 		B846BC8E7CFA8262A2739984 /* fm95.5.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fm95.5.png; sourceTree = "<group>"; };
 		BA876DDE93F9581C14371343 /* glz.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = glz.jpg; sourceTree = "<group>"; };
@@ -357,6 +395,7 @@
 		CA43CEA5DE2DF032C96546BB /* bb.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = bb.jpg; sourceTree = "<group>"; };
 		CA8A8F1F750380459BD5FF12 /* SubtitleProviders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleProviders.swift; sourceTree = "<group>"; };
 		CAA909121630FC2E9FA8E4A2 /* walla.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = walla.png; sourceTree = "<group>"; };
+		CF0368A704CDB7EAACC45753 /* VelagramDownloadActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = VelagramDownloadActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		CF1B887F578C111B40A75AF9 /* news.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = news.jpg; sourceTree = "<group>"; };
 		CF54F31937B14C927F025A7E /* 102fm.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = 102fm.jpg; sourceTree = "<group>"; };
 		D09CCE1D7B84DF1D53CE7C9E /* ThirdPartyNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = ThirdPartyNotices.txt; sourceTree = "<group>"; };
@@ -398,6 +437,14 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		18DB99B12915B84C78FC5323 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1B4D0077A51D17B5E0092416 /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		76E1F253A278D88EDA23E782 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -440,6 +487,25 @@
 				99A8A6F26B90B3E1720915D2 /* MediaRuntime */,
 			);
 			path = Packages;
+			sourceTree = "<group>";
+		};
+		29E85EBD989577B1861353FB /* Downloads Activity */ = {
+			isa = PBXGroup;
+			children = (
+				914977FE9AFDF4C04B3A7B3C /* DownloadActivityAttributes.swift */,
+				B6E3CF8C3A8E70E38DC80340 /* DownloadActivityController.swift */,
+				1C35E8303D0CA56A25D82B6F /* DownloadActivityViews.swift */,
+			);
+			name = "Downloads Activity";
+			path = Velagram/DownloadsActivity;
+			sourceTree = "<group>";
+		};
+		327259B717BD5752E23484F4 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				686269D4858F8D1BD8330762 /* Foundation.framework */,
+			);
+			name = iOS;
 			sourceTree = "<group>";
 		};
 		46B27D3667BE655A99BE1C42 /* VelagramTests */ = {
@@ -577,10 +643,19 @@
 			path = images;
 			sourceTree = "<group>";
 		};
+		63B0175E147885580C5383C2 /* Fixtures */ = {
+			isa = PBXGroup;
+			children = (
+				556694216D0A6D75245518A8 /* NativeInteraction.mp4 */,
+			);
+			path = Fixtures;
+			sourceTree = "<group>";
+		};
 		75DB0270F66E7D60AEBC5B36 /* VelagramUITests */ = {
 			isa = PBXGroup;
 			children = (
 				4A56AFE17D3CC2587EC15C6F /* VelagramUITests.swift */,
+				63B0175E147885580C5383C2 /* Fixtures */,
 			);
 			path = VelagramUITests;
 			sourceTree = "<group>";
@@ -596,6 +671,17 @@
 				80953BA86C5A6A81C93CABC2 /* ServerViews.swift */,
 			);
 			path = Velagram;
+			sourceTree = "<group>";
+		};
+		915986FAF31EA335C0FEBBA8 /* Download Activity Widget */ = {
+			isa = PBXGroup;
+			children = (
+				0F27064C4C39559584725753 /* DownloadActivityWidget.swift */,
+				162D5B23BF05AE5A8EA1A43B /* Info.plist */,
+				52CA4972C9A561FA21D05A6E /* DownloadActivity.entitlements */,
+			);
+			name = "Download Activity Widget";
+			path = VelagramDownloadActivity;
 			sourceTree = "<group>";
 		};
 		A6A8B15DC86C672C46C54D9B /* Services */ = {
@@ -700,6 +786,14 @@
 			path = Features;
 			sourceTree = "<group>";
 		};
+		EFD2C90882E8E9F459CC542F /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				327259B717BD5752E23484F4 /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
 		F1CAC27B45AFA1EFB836FA5D = {
 			isa = PBXGroup;
 			children = (
@@ -709,6 +803,9 @@
 				46B27D3667BE655A99BE1C42 /* VelagramTests */,
 				75DB0270F66E7D60AEBC5B36 /* VelagramUITests */,
 				F25857D04244B5E54E84698E /* Products */,
+				29E85EBD989577B1861353FB /* Downloads Activity */,
+				EFD2C90882E8E9F459CC542F /* Frameworks */,
+				915986FAF31EA335C0FEBBA8 /* Download Activity Widget */,
 			);
 			sourceTree = "<group>";
 		};
@@ -718,6 +815,7 @@
 				EE6B7F3281284517AE1C909B /* Velagram.app */,
 				313BF18E1AD7FD6B2A8000F6 /* VelagramTests.xctest */,
 				AACA4119E0AFD7E2B7864BE7 /* VelagramUITests.xctest */,
+				CF0368A704CDB7EAACC45753 /* VelagramDownloadActivity.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -738,11 +836,26 @@
 				99973ABA9741F2ED71E44FFB /* PBXTargetDependency */,
 			);
 			name = VelagramTests;
-			packageProductDependencies = (
-			);
 			productName = VelagramTests;
 			productReference = 313BF18E1AD7FD6B2A8000F6 /* VelagramTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		833B6BD4C4CA12C9B86E6FB0 /* VelagramDownloadActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 00E2A763CCD66F20136F84AA /* Build configuration list for PBXNativeTarget "VelagramDownloadActivity" */;
+			buildPhases = (
+				690CD139927AACCDA5C3DCD2 /* Sources */,
+				18DB99B12915B84C78FC5323 /* Frameworks */,
+				A74F0527E08B130B92599B7E /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = VelagramDownloadActivity;
+			productName = VelagramDownloadActivity;
+			productReference = CF0368A704CDB7EAACC45753 /* VelagramDownloadActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 		9AD04019DD31B34B18751FF7 /* Velagram */ = {
 			isa = PBXNativeTarget;
@@ -751,10 +864,12 @@
 				D260A6CF52BF0246E8B486FD /* Sources */,
 				564699129CC5F90B79BFF1F4 /* Resources */,
 				76E1F253A278D88EDA23E782 /* Frameworks */,
+				CD77C326D0C9405F656B2F9B /* Embed Download Activity */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				CC713EBC906B70B6988B9AA5 /* PBXTargetDependency */,
 			);
 			name = Velagram;
 			packageProductDependencies = (
@@ -779,8 +894,6 @@
 				CBE6FF5744373BACA77F3BFC /* PBXTargetDependency */,
 			);
 			name = VelagramUITests;
-			packageProductDependencies = (
-			);
 			productName = VelagramUITests;
 			productReference = AACA4119E0AFD7E2B7864BE7 /* VelagramUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
@@ -798,9 +911,21 @@
 						DevelopmentTeam = A97K2SS8D9;
 						ProvisioningStyle = Automatic;
 					};
+					833B6BD4C4CA12C9B86E6FB0 = {
+						SystemCapabilities = {
+							com.apple.ApplicationGroups.iOS = {
+								enabled = 1;
+							};
+						};
+					};
 					9AD04019DD31B34B18751FF7 = {
 						DevelopmentTeam = A97K2SS8D9;
 						ProvisioningStyle = Automatic;
+						SystemCapabilities = {
+							com.apple.ApplicationGroups.iOS = {
+								enabled = 1;
+							};
+						};
 					};
 					C3F9FA41F7C5AAA96B8978EA = {
 						DevelopmentTeam = A97K2SS8D9;
@@ -820,7 +945,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				C069D1F75F524A6A507B14A8 /* XCRemoteSwiftPackageReference "google-cast-ios-sdk" */,
-				BCF4E856DE1DC99E7E1DE17F /* XCLocalSwiftPackageReference "Packages/MediaRuntime" */,
+				BCF4E856DE1DC99E7E1DE17F /* XCLocalSwiftPackageReference "MediaRuntime" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = F25857D04244B5E54E84698E /* Products */;
@@ -830,6 +955,7 @@
 				9AD04019DD31B34B18751FF7 /* Velagram */,
 				2F9C9073204734A2685318CA /* VelagramTests */,
 				C3F9FA41F7C5AAA96B8978EA /* VelagramUITests */,
+				833B6BD4C4CA12C9B86E6FB0 /* VelagramDownloadActivity */,
 			);
 		};
 /* End PBXProject section */
@@ -839,6 +965,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				4A5B13737A4E49FC6780BE2C /* NativeInteraction.mp4 in Resources */,
 				1894680B16FB7CB85C7C70E9 /* TelegramInteraction.mkv in Resources */,
 				9AA5F3913DAB1527FF8705B1 /* TelegramNativePlayback.mp4 in Resources */,
 			);
@@ -956,6 +1083,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A74F0527E08B130B92599B7E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -964,6 +1098,16 @@
 			buildActionMask = 2147483647;
 			files = (
 				D9B63DD77F451A1EF6BA4AF2 /* VelagramUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		690CD139927AACCDA5C3DCD2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E1773B818643A6EE6470E841 /* DownloadActivityAttributes.swift in Sources */,
+				C76E502A2BC46E9D1B994092 /* DownloadActivityWidget.swift in Sources */,
+				0EFA0C169A2153E69A4277FE /* DownloadActivityViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1057,6 +1201,9 @@
 				4E27C36A56FF47E7C2FFD2BC /* ViewModels.swift in Sources */,
 				451A27FE218026CD9B23D24A /* Views.swift in Sources */,
 				58FD89273F6E3FFED2939771 /* VixcloudResolver.swift in Sources */,
+				8350415B08DD9D40F5372577 /* DownloadActivityAttributes.swift in Sources */,
+				500DA9D1EC94C4A544E6B8A5 /* DownloadActivityController.swift in Sources */,
+				1A2004441836FEBAD9EFF062 /* DownloadActivityViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1072,6 +1219,12 @@
 			isa = PBXTargetDependency;
 			target = 9AD04019DD31B34B18751FF7 /* Velagram */;
 			targetProxy = E4880AEA1D297044C1A5C022 /* PBXContainerItemProxy */;
+		};
+		CC713EBC906B70B6988B9AA5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = VelagramDownloadActivity;
+			target = 833B6BD4C4CA12C9B86E6FB0 /* VelagramDownloadActivity */;
+			targetProxy = 0DE5D567E76EBA69F8F2002A /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1110,6 +1263,32 @@
 			};
 			name = Release;
 		};
+		9C5C574CAB6DCF2BABBB17F6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = VelagramDownloadActivity/DownloadActivity.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = A97K2SS8D9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = VelagramDownloadActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.refael.Velagram.DownloadActivity;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.10;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 		A1FF35C7E79CA30576CB5940 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1129,6 +1308,33 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
+		};
+		A8FB403916EF8907AD19735F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = VelagramDownloadActivity/DownloadActivity.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = A97K2SS8D9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = VelagramDownloadActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.refael.Velagram.DownloadActivity;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.10;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
 		};
 		AC19764B83957322702E336D /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -1219,7 +1425,11 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				OTHER_LDFLAGS = "$(inherited) -framework AppIntents";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					AppIntents,
+				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -1288,7 +1498,11 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				OTHER_LDFLAGS = "$(inherited) -framework AppIntents";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					AppIntents,
+				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -1318,6 +1532,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		00E2A763CCD66F20136F84AA /* Build configuration list for PBXNativeTarget "VelagramDownloadActivity" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A8FB403916EF8907AD19735F /* Release */,
+				9C5C574CAB6DCF2BABBB17F6 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		57B0DCFCC55119D617F18CD8 /* Build configuration list for PBXNativeTarget "VelagramUITests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
@@ -1357,7 +1580,7 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		BCF4E856DE1DC99E7E1DE17F /* XCLocalSwiftPackageReference "Packages/MediaRuntime" */ = {
+		BCF4E856DE1DC99E7E1DE17F /* XCLocalSwiftPackageReference "MediaRuntime" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/MediaRuntime;
 		};

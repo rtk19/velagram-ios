@@ -5,6 +5,21 @@ import Testing
 
 @Suite("Subtitle performance pipeline", .serialized)
 struct SubtitlePipelineTests {
+    @Test("Episode cleanup removes only that episode's subtitle cache")
+    func removesOnlyOneEpisode() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SubtitleRenditionCache(directory: directory)
+        let subtitle = SubtitleSource(id: "cleanup", providerID: "fixture", providerName: "Fixture", label: "English", languageCode: "en", url: URL(string: "https://example.invalid/sub.vtt")!)
+        let rendition = HLSSubtitleRendition(subtitle: subtitle, cues: [SubtitleCue(startTime: 1, endTime: 2, text: "Hello")])
+        await cache.store(rendition: rendition, contentID: "episode-a")
+        await cache.store(rendition: rendition, contentID: "episode-b")
+        #expect(await cache.storageBytes(contentIDs: ["episode-a"]) > 0)
+        await cache.remove(contentIDs: ["episode-a"])
+        #expect(await cache.cachedRenditions(for: "episode-a").isEmpty)
+        #expect(await cache.cachedRenditions(for: "episode-b").count == 1)
+    }
+
     @Test("Cache identity survives signed URL changes and second playback avoids a download")
     func stableSignedURLCacheKey() async throws {
         let directory = temporaryDirectory()
@@ -337,7 +352,7 @@ struct SubtitlePipelineTests {
 
     @MainActor
     @Test("Backup includes remembered selection while cue cache stays outside the archive")
-    func backupBoundary() throws {
+    func backupBoundary() async throws {
         let support = temporaryDirectory()
         let restoredSupport = temporaryDirectory()
         let cacheDirectory = temporaryDirectory()
@@ -357,14 +372,14 @@ struct SubtitlePipelineTests {
         )
         let library = LibraryStore(directory: support)
         library.updateSubtitleSelectionPreference(preference, for: request)
-        let backup = try library.exportUserData()
+        let backup = try await library.exportUserData()
         let backupText = String(decoding: backup, as: UTF8.self)
 
         #expect(backupText.contains("subtitle-selection-preferences.json"))
         #expect(!backupText.contains("cache-only-marker"))
 
         let restored = LibraryStore(directory: restoredSupport)
-        try restored.importUserData(backup)
+        try await restored.importUserData(backup)
         #expect(restored.subtitleSelectionPreference(for: request) == preference)
     }
 
