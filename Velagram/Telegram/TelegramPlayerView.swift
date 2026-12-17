@@ -149,6 +149,148 @@ struct PlayerTrackChoice: Identifiable, Equatable {
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var nowPlayingArtworkGeneration = UUID()
     private var subtitleDiscoveryTask: Task<Void, Never>?
+    private var nativeSubtitleTask: Task<Void, Never>?
+    private var nativeSubtitleTimingTask: Task<Void, Never>?
+    private var nativeSubtitleServer: HLSSubtitleLoopbackServer?
+    private var nativeSubtitleVideoServer: TelegramStreamServer?
+    private var nativeSubtitleVideoHost: String?
+
+    private var supportsNativeSubtitleInjection: Bool {
+        guard let originalURL else { return false }
+        let ext = originalURL.pathExtension.lowercased()
+        if ext == "m3u8" { return true }
+        return ["mp4", "m4v", "mov"].contains(ext) && (server != nil || originalURL.isFileURL)
+    }
+
+    private func nativeSubtitleSource(_ url: URL, networkHost: String?) async throws -> (URL, TelegramStreamServer?) {
+        if url.pathExtension.lowercased() == "m3u8" { return (url, nil) }
+        if networkHost == nil, let server { return (try await server.publishFragmentedMP4(), nil) }
+        if let nativeSubtitleVideoServer, nativeSubtitleVideoHost == networkHost {
+            return (try await nativeSubtitleVideoServer.publishFragmentedMP4(), nativeSubtitleVideoServer)
+        }
+        let local = url.isFileURL ? url : TelegramDownloads.shared.local(current)
+        let source = try TelegramStreamServer(transport: store.transport, media: current,
+                                              networkSharing: networkHost != nil, localFile: local)
+        _ = try await source.start(filename: current.name)
+        let playlist = try await source.publishFragmentedMP4()
+        try Task.checkCancellation()
+        return (playlist, source)
+    }
+    var nativeSubtitleError: String?
+    private var nativeSubtitleSelection: HLSSubtitleRendition?
+    private var nativeSubtitleOption: AVMediaSelectionOption?
+    var isPreparingNativeSubtitle: Bool { nativeSubtitleTask != nil }
+
+    private var subtitleFileKey: String {
+        if let unique = current.remoteUniqueID, !unique.isEmpty { return "telegram-file:" + unique }
+        if current.chatID != 0 || current.messageID != 0 {
+            return "telegram-message:\(current.chatID):\(current.messageID)"
+        }
+        return "telegram-url:" + (originalURL?.absoluteString ?? current.name)
+    }
+
+    private var subtitlePreferenceKey: String { "velagram.subtitle.selection." + subtitleFileKey }
+
+    private func installNativeSubtitle(_ rendition: HLSSubtitleRendition, select: Bool = true, networkHost: String? = nil) {
+        nativeSubtitleTimingTask?.cancel(); nativeSubtitleTimingTask = nil
+        guard let originalURL else { return }
+        nativeSubtitleTask?.cancel()
+        nativeSubtitleError = nil
+        let token = generation
+        let fileKey = subtitleFileKey
+        let offset = subtitleDelay
+        nativeSubtitleTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled, generation == token { nativeSubtitleTask = nil } }
+            do {
+                let (streamURL, videoServer) = try await nativeSubtitleSource(originalURL, networkHost: networkHost)
+                let source = PlaybackSource(url: streamURL, headers: sourceHeaders, subtitles: [],
+                                            preferredPeakBitRate: nil)
+                let asset = try await HLSSubtitleInjector.prepare(
+                    source: source, renditions: [rendition], timingOffset: offset, client: HTTPClient()
+                )
+                defer { try? FileManager.default.removeItem(at: asset.workingDirectory) }
+                try Task.checkCancellation()
+                let server = HLSSubtitleLoopbackServer(host: networkHost ?? "127.0.0.1")
+                let url = try await server.publish(asset)
+                let playbackAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": sourceHeaders])
+                let stagedItem = AVPlayerItem(asset: playbackAsset)
+                stagedItem.preferredForwardBufferDuration = 5
+                let stagingPlayer = AVPlayer(playerItem: stagedItem)
+                stagingPlayer.allowsExternalPlayback = false
+                defer { stagingPlayer.replaceCurrentItem(with: nil) }
+                guard let group = try await playbackAsset.loadMediaSelectionGroup(for: .legible),
+                      let option = group.options.first(where: { asset.displayNames.contains($0.displayName) }) else {
+                    throw AppError.decoding("Native subtitle track")
+                }
+                let audio = try await playbackAsset.loadMediaSelectionGroup(for: .audible)
+                let deadline = ContinuousClock.now + .seconds(15)
+                while stagedItem.status == .unknown, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                guard stagedItem.status == .readyToPlay else { throw stagedItem.error ?? URLError(.timedOut) }
+                try Task.checkCancellation()
+                guard !stopped, generation == token, !casting else { return }
+                // AVFoundation can retain the staged item's association with
+                // its first player even after that player detaches it.
+                let candidate = AVPlayerItem(asset: playbackAsset)
+                candidate.preferredForwardBufferDuration = 5
+                let oldItem = nativePlayer.currentItem
+                let audioName = nativeAudioGroup.flatMap { oldItem?.currentMediaSelection.selectedMediaOption(in: $0)?.displayName }
+                let position = nativePlayer.currentTime()
+                let shouldPlay = nativePlayer.timeControlStatus != .paused
+                nativePlayer.replaceCurrentItem(with: candidate)
+                nativeSubtitleServer = server
+                nativeSubtitleVideoServer = videoServer
+                nativeSubtitleVideoHost = networkHost
+                nativeSubtitleSelection = rendition
+                nativeSubtitleOption = option
+                nativeAudioGroup = audio
+                nativeTextGroup = group
+                nativeTracksLoaded = true
+                nativePlayer.appliesMediaSelectionCriteriaAutomatically = false
+                candidate.select(select ? option : nil, in: group)
+                if let audio, let match = audio.options.first(where: { $0.displayName == audioName }) {
+                    candidate.select(match, in: audio)
+                }
+                if position.isNumeric {
+                    candidate.seek(to: position, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+                }
+                if shouldPlay { nativePlayer.playImmediately(atRate: requestedRate) }
+                externalCues = []
+                subtitleText = ""
+                externalSubtitleSource = rendition.subtitle
+                subtitleName = select ? option.displayName : "Off"
+                playbackURL = url
+                refreshNativeTracks()
+                if rememberPlayback { await SubtitleRenditionCache.shared.store(rendition: rendition, contentID: fileKey) }
+                guard !Task.isCancelled, !stopped, generation == token, nativePlayer.currentItem === candidate else { return }
+                recordNativeSubtitleSelection()
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled, !stopped, generation == token else { return }
+                if originalURL.pathExtension.lowercased() != "m3u8", nativeSubtitleSelection == nil,
+                   (error as? URLError)?.code == .cannotDecodeContentData {
+                    showSubtitleOverlay(rendition.cues, name: rendition.subtitle.label, source: rendition.subtitle)
+                    nativeSubtitleError = "Native subtitles are unavailable for this file. Subtitles are displayed on this device."
+                    return
+                }
+                nativeSubtitleError = "Could not add the native subtitle track."
+                notice = nativeSubtitleError
+            }
+        }
+    }
+
+    private func recordNativeSubtitleSelection() {
+        guard let rendition = nativeSubtitleSelection, let group = nativeTextGroup,
+              let item = nativePlayer.currentItem else { return }
+        let selected = item.currentMediaSelection.selectedMediaOption(in: group)
+        subtitleName = selected?.displayName ?? "Off"
+        let value = selected == nil ? "off" : (selected == nativeSubtitleOption ? rendition.subtitle.syncKey : nil)
+        if rememberPlayback, let value, UserDefaults.standard.string(forKey: subtitlePreferenceKey) != value {
+            UserDefaults.standard.set(value, forKey: subtitlePreferenceKey)
+        }
+    }
     private var cacheLease: CacheUsage.Lease?
     private var lastAdvance = ProcessInfo.processInfo.systemUptime
     private(set) var userPaused = false
@@ -156,7 +298,7 @@ struct PlayerTrackChoice: Identifiable, Equatable {
     var casting = false
     var pipController: (any VLCPictureInPictureWindowControlling)?
     weak var pipAdapter: VLCPiPMediaController?
-    var hasExternalSubtitles: Bool { !externalCues.isEmpty }
+    var hasExternalSubtitles: Bool { !externalCues.isEmpty || nativeSubtitleSelection != nil }
     private var externalRenderedByVLC = false
     var clock: PlayerPlaybackClock { engine.clock }
     var position: Double {
@@ -265,6 +407,8 @@ struct PlayerTrackChoice: Identifiable, Equatable {
         lifecycle = .preparing
         if retirementTask != nil { player = VLCMediaPlayer(); retirementTask = nil }
         subtitleDiscoveryTask?.cancel()
+        nativeSubtitleTimingTask?.cancel(); nativeSubtitleTimingTask = nil
+        nativeSubtitleTask?.cancel(); nativeSubtitleTask = nil; nativeSubtitleServer = nil; nativeSubtitleSelection = nil; nativeSubtitleOption = nil; nativeSubtitleVideoServer = nil; nativeSubtitleVideoHost = nil
         metricsTask?.cancel()
         embeddedTextID = nil; embeddedTrackIndex = nil; embeddedCaptions = MatroskaCaptionCache()
         diagnostics = PlaybackDiagnostics(total: current.size, recordingEnabled: UserDefaults.standard.bool(forKey: "player.diagnosticsEnabled"))
@@ -319,7 +463,9 @@ struct PlayerTrackChoice: Identifiable, Equatable {
             rate = Float(catalogRequest.flatMap { library?.playbackRate(for: $0, defaultRate: defaultRate) } ?? remembered[rateKey] ?? defaultRate)
             if rememberPlayback, current.chatID != 0 { store.remember(current) }
             useNative = Self.prefersNative(current)
-            if let environment, catalogRequest != nil, subtitlesEnabled, !OfflineConnectivity.shared.isOffline {
+            let savedNativeSubtitle = useNative && supportsNativeSubtitleInjection
+                ? UserDefaults.standard.string(forKey: subtitlePreferenceKey) : nil
+            if let environment, catalogRequest != nil, subtitlesEnabled, savedNativeSubtitle == nil, !OfflineConnectivity.shared.isOffline {
                 if UserDefaults.standard.string(forKey: "player.subtitleLoadingMode") == SubtitleLoadingMode.completeBeforePlayback.rawValue {
                     await loadPreferredSubtitles(environment: environment)
                     try Task.checkCancellation(); guard !stopped, generation == token else { return }
@@ -328,6 +474,17 @@ struct PlayerTrackChoice: Identifiable, Equatable {
                 }
             }
             if useNative { openNative(url) } else { try await openVLC(url) }
+            if let savedNativeSubtitle, savedNativeSubtitle != "off" {
+                let key = subtitleFileKey
+                subtitleDiscoveryTask = Task { [weak self] in
+                    let cached = await SubtitleRenditionCache.shared.cachedRenditions(for: key)
+                    guard let self, !Task.isCancelled, !stopped, generation == token,
+                          nativeSubtitleTask == nil, let entry = cached.first(where: {
+                              $0.rendition.subtitle.syncKey == savedNativeSubtitle
+                          }) else { return }
+                    installNativeSubtitle(entry.rendition)
+                }
+            }
             startMetrics()
             configureCasting()
             while !Task.isCancelled && !stopped && generation == token {
@@ -447,7 +604,19 @@ struct PlayerTrackChoice: Identifiable, Equatable {
             playing = client.mediaStatus?.playerState == .playing
             buffering = client.mediaStatus?.playerState == .buffering
         } else if useNative {
-            if nativePlayer.isExternalPlaybackActive, !airPlayAttempted, current.remoteURL == nil { await prepareAirPlay(); return }
+            if nativePlayer.isExternalPlaybackActive, !airPlayAttempted, current.remoteURL == nil || nativeSubtitleSelection != nil { await prepareAirPlay(); return }
+            if nativePlayer.currentItem?.status == .failed, nativeSubtitleSelection != nil, let originalURL {
+                let shouldPlay = playing || buffering
+                nativeSubtitleServer = nil
+                nativeSubtitleSelection = nil
+                nativeSubtitleOption = nil; nativeSubtitleVideoServer = nil; nativeSubtitleVideoHost = nil
+                pendingResume = position
+                resumed = false
+                playbackURL = originalURL
+                openNative(originalURL, autoplay: shouldPlay)
+                notice = "The subtitle stream stopped. Restored the original video."
+                return
+            }
             if nativePlayer.currentItem?.status == .failed, !nativeFallbackAttempted, let url = playbackURL {
                 pendingResume = max(position, library.flatMap { library in catalogRequest.map { library.resumePosition(for: $0) } } ?? 0)
                 diagnostics?.event("native_failed_fallback")
@@ -586,7 +755,9 @@ struct PlayerTrackChoice: Identifiable, Equatable {
             let language = UserDefaults.standard.string(forKey: "player.audioLanguage") ?? "en"
             if let option = group.options.first(where: { SubtitleLanguage.canonicalCode($0.extendedLanguageTag ?? $0.locale?.language.languageCode?.identifier) == SubtitleLanguage.canonicalCode(language) }) { item.select(option, in: group) }
         }
-        if !externalCues.isEmpty, let group = nativeTextGroup { item.select(nil, in: group) }
+        if UserDefaults.standard.string(forKey: subtitlePreferenceKey) == "off", let group = nativeTextGroup {
+            item.select(nil, in: group); subtitleName = "Off"; selectedSubtitleID = "off"
+        } else if !externalCues.isEmpty, let group = nativeTextGroup { item.select(nil, in: group) }
         else if catalogRequest != nil, let group = nativeTextGroup {
             let language = UserDefaults.standard.string(forKey: "player.subtitleLanguage.primary") ?? "en"
             if !subtitlesEnabled { item.select(nil, in: group); selectedSubtitleID = "off"; subtitleName = "Off" }
@@ -628,6 +799,7 @@ struct PlayerTrackChoice: Identifiable, Equatable {
     }
     private func refreshNativeTracks() {
         guard let item = nativePlayer.currentItem else { return }
+        recordNativeSubtitleSelection()
         audioTracks = nativeAudioGroup.map { group in group.options.enumerated().map { index, option in
             PlayerTrackChoice(id: String(index), name: option.displayName, selected: item.currentMediaSelection.selectedMediaOption(in: group) == option)
         } } ?? []
@@ -642,6 +814,9 @@ struct PlayerTrackChoice: Identifiable, Equatable {
     }
     func selectSubtitle(_ id: String?) {
         guard !stopped else { return }
+        nativeSubtitleTimingTask?.cancel(); nativeSubtitleTimingTask = nil
+        nativeSubtitleTask?.cancel(); nativeSubtitleTask = nil
+        nativeSubtitleError = nil
         if rememberPlayback, let catalogRequest { library?.updateSubtitleVisibilityPreference(id != nil, for: catalogRequest) }
         embeddedTextID = nil; embeddedTrackIndex = nil
         externalCues = []; externalSubtitleSource = nil; subtitleText = ""; selectedSubtitleID = id ?? "off"
@@ -655,6 +830,18 @@ struct PlayerTrackChoice: Identifiable, Equatable {
     }
     func setExternalSubtitles(_ cues: [SubtitleCue], name: String, source: SubtitleSource? = nil) {
         guard !stopped else { return }
+        if useNative, supportsNativeSubtitleInjection {
+            let track = source ?? SubtitleSource(providerID: "local", providerName: "Files", label: name,
+                                                url: URL(fileURLWithPath: "/" + name),
+                                                stableKey: "import:" + UUID().uuidString)
+            let networkHost = airPlayAttempted ? LocalNetworkAddress.wifiIPv4() : nil
+            installNativeSubtitle(HLSSubtitleRendition(subtitle: track, cues: cues), networkHost: networkHost)
+            return
+        }
+        showSubtitleOverlay(cues, name: name, source: source)
+    }
+
+    private func showSubtitleOverlay(_ cues: [SubtitleCue], name: String, source: SubtitleSource?) {
         selectSubtitle(nil); externalCues = cues; selectedSubtitleID = "external"; subtitleName = name
         externalSubtitleSource = source
         if rememberPlayback, let source, let catalogRequest {
@@ -825,6 +1012,17 @@ struct PlayerTrackChoice: Identifiable, Equatable {
         guard !stopped else { return }
         player.currentAudioPlaybackDelay = Int(audioDelay * 1_000_000)
         player.currentVideoSubTitleDelay = Int(subtitleDelay * 1_000_000)
+        if let rendition = nativeSubtitleSelection {
+            nativeSubtitleTimingTask?.cancel()
+            nativeSubtitleTimingTask = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                guard let self, !stopped, let group = nativeTextGroup else { return }
+                let selection = nativePlayer.currentItem?.currentMediaSelection.selectedMediaOption(in: group)
+                nativeSubtitleTimingTask = nil
+                let host = (playbackURL?.host).flatMap { $0 == "127.0.0.1" ? nil : $0 }
+                installNativeSubtitle(rendition, select: selection != nil && selection == nativeSubtitleOption, networkHost: host)
+            }
+        }
         if rememberPlayback { UserDefaults.standard.set(["audio": audioDelay, "subtitle": subtitleDelay], forKey: "velagram.telegram.timing.\(progressID)") }
     }
     private var checkpointInterval: TimeInterval {
@@ -888,6 +1086,16 @@ struct PlayerTrackChoice: Identifiable, Equatable {
         let token = generation
         airPlayAttempted = true
         guard useNative else { return }
+        if let rendition = nativeSubtitleSelection, let group = nativeTextGroup {
+            guard let host = LocalNetworkAddress.wifiIPv4() else {
+                notice = "Connect this device and your TV to the same Wi-Fi network."
+                return
+            }
+            guard playbackURL?.host != host else { return }
+            let selection = nativePlayer.currentItem?.currentMediaSelection.selectedMediaOption(in: group)
+            installNativeSubtitle(rendition, select: selection != nil && selection == nativeSubtitleOption, networkHost: host)
+            return
+        }
         do {
             let url = try await prepareNetworkURL()
             guard !stopped, generation == token, url != playbackURL else { return }
@@ -919,7 +1127,14 @@ struct PlayerTrackChoice: Identifiable, Equatable {
             }
             var payload = CastPlaybackPayload(url: url, title: self.catalogRequest?.displayTitle ?? self.current.title,
                 mimeType: self.current.mimeType.isEmpty ? "video/mp4" : self.current.mimeType, position: self.position, duration: self.duration)
-            if !self.externalCues.isEmpty { payload.subtitleURL = self.networkServer?.addResource(name: "subtitles.vtt", data: CaptionTimeline.webVTT(self.externalCues, delay: self.subtitleDelay), mimeType: "text/vtt") }
+            let hasSelectedNativeSubtitle = self.nativeTextGroup.flatMap {
+                self.nativePlayer.currentItem?.currentMediaSelection.selectedMediaOption(in: $0)
+            }.map { $0 == self.nativeSubtitleOption } ?? false
+            let cues = hasSelectedNativeSubtitle ? self.nativeSubtitleSelection?.cues ?? [] : self.externalCues
+            if !cues.isEmpty {
+                payload.subtitleURL = self.networkServer?.addResource(name: "subtitles.vtt",
+                    data: CaptionTimeline.webVTT(cues, delay: self.subtitleDelay), mimeType: "text/vtt")
+            }
             return payload
         }
         cast.onStarted = { [weak self] in guard let self, !self.stopped else { return }; self.endTemporarySpeed(); self.nativePlayer.pause(); self.player.pause(); self.casting = true; self.opening = false }
@@ -945,6 +1160,8 @@ struct PlayerTrackChoice: Identifiable, Equatable {
         nowPlayingArtworkTask?.cancel(); nowPlayingArtworkTask = nil
         nowPlayingArtworkGeneration = UUID(); nowPlayingArtwork = nil
         subtitleDiscoveryTask?.cancel(); subtitleDiscoveryTask = nil
+        nativeSubtitleTimingTask?.cancel(); nativeSubtitleTimingTask = nil
+        nativeSubtitleTask?.cancel(); nativeSubtitleTask = nil; nativeSubtitleServer = nil; nativeSubtitleSelection = nil; nativeSubtitleOption = nil; nativeSubtitleVideoServer = nil; nativeSubtitleVideoHost = nil
         metricsTask?.cancel(); metricsTask = nil; diagnostics?.event("stop", ["position": position])
         lifecycle = .stopping
         // Native playback pauses synchronously below. VLC's stop is deferred
@@ -1009,6 +1226,15 @@ struct PlayerTrackChoice: Identifiable, Equatable {
     }
     private func installSystemControls() {
         guard notificationTokens.isEmpty else { return }
+        notificationTokens.append(NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, !self.stopped, self.nativeSubtitleSelection != nil,
+                      let item = note.object as? AVPlayerItem, item === self.nativePlayer.currentItem else { return }
+                self.refreshNativeTracks()
+            }
+        })
         notificationTokens.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0

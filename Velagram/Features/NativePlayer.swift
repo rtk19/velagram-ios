@@ -54,12 +54,17 @@ final class HLSSubtitleLoopbackServer {
         let contentType: String
     }
 
+    private let host: String
     private var listener: NWListener?
     private var listenerPort: NWEndpoint.Port?
     private var listenerError: NWError?
     private var routes: [String: Route] = [:]
     private var requestBuffers: [ObjectIdentifier: Data] = [:]
     private var connections: [ObjectIdentifier: NWConnection] = [:]
+
+    init(host: String = "127.0.0.1") {
+        self.host = host
+    }
 
     deinit {
         listener?.cancel()
@@ -69,7 +74,7 @@ final class HLSSubtitleLoopbackServer {
     func publish(_ asset: InjectedHLSSubtitleAsset) async throws -> URL {
         let port = try await startIfNeeded()
         let token = UUID().uuidString
-        guard let rootURL = URL(string: "http://127.0.0.1:\(port.rawValue)/\(token)/") else {
+        guard let rootURL = URL(string: "http://\(host):\(port.rawValue)/\(token)/") else {
             throw AppError.invalidURL
         }
 
@@ -121,7 +126,7 @@ final class HLSSubtitleLoopbackServer {
             let parameters = NWParameters.tcp
             // Bind to loopback explicitly. acceptLocalOnly restricts peers to the
             // local link and can reject loopback requests before they are accepted.
-            parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+            parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: .any)
             let listener = try NWListener(using: parameters)
             listener.stateUpdateHandler = { [weak self] state in
                 MainActor.assumeIsolated {

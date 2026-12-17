@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import Velagram
@@ -5,6 +6,47 @@ import Testing
 /// Explicit opt-in only: reads an already authenticated simulator account.
 /// Records counts/assertions, never private filenames, captions, or chat names.
 struct TelegramCatalogLiveTests {
+    @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["VELAGRAM_LIVE_MP4_SUBTITLES"] == "1"))
+    func liveTelegramMP4SelectsAnExternalNativeSubtitle() async throws {
+        let store = TelegramStore.shared
+        await store.start()
+        for _ in 0..<100 where !store.ready { try await Task.sleep(for: .milliseconds(100)) }
+        try #require(store.ready, "An authenticated Telegram simulator is required.")
+        let result = try await store.transport.call("searchMessages", [
+            "query": .string(""), "offset": .string(""), "limit": .integer(100),
+            "filter": .request("searchMessagesFilterVideo"), "min_date": .integer(0), "max_date": .integer(0)
+        ])
+        let media = try #require(result["messages"].array.compactMap(TelegramMedia.parse).first {
+            $0.fileID != nil && $0.size > 0 && $0.name.lowercased().hasSuffix(".mp4")
+        }, "The authenticated account must have a Telegram MP4.")
+        let session = TelegramPlayerSession(media: media, store: store, queue: [], rememberPlayback: false)
+        let playback = Task { await session.start() }
+        defer { playback.cancel(); session.stop() }
+        for _ in 0..<250 {
+            if session.nativePlayer.currentItem?.status == .readyToPlay || session.failure != nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try #require(session.nativePlayer.currentItem?.status == .readyToPlay, "The live Telegram MP4 must start.")
+        session.setExternalSubtitles([SubtitleCue(startTime: 0, endTime: 12, text: "Native subtitle test")],
+                                     name: "Native subtitle test")
+        for _ in 0..<300 where session.isPreparingNativeSubtitle {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try #require(session.nativeSubtitleError == nil)
+        let item = try #require(session.nativePlayer.currentItem)
+        for _ in 0..<150 where item.status == .unknown {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try #require(item.status == .readyToPlay, "The replacement item must be playable.")
+        let loadedGroup = try await item.asset.loadMediaSelectionGroup(for: .legible)
+        let group = try #require(loadedGroup)
+        let selected = try #require(item.currentMediaSelection.selectedMediaOption(in: group))
+        #expect(selected.displayName.contains("Native subtitle test"))
+        item.select(nil, in: group)
+        #expect(item.currentMediaSelection.selectedMediaOption(in: group) == nil)
+        await session.close()
+    }
+
     @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["VELAGRAM_LIVE_TELEGRAM"] == "1"))
     func catalogSearchFindsAnExistingAccountRelease() async throws {
         let store = TelegramStore.shared

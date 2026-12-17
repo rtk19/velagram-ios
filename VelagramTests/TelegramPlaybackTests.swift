@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Network
 import UIKit
@@ -8,6 +9,55 @@ import VLCKit
 private final class TelegramFixtureBundle: NSObject {}
 
 struct TelegramPlaybackTests {
+    @MainActor @Test(arguments: ["streaming", "partial", "downloaded"])
+    func nativeMP4SubtitlesThroughTelegramRangeBridge(mode: String) async throws {
+        let fileURL = try #require(Bundle(for: TelegramFixtureBundle.self)
+            .url(forResource: "TelegramNativePlayback", withExtension: "mp4"))
+        let size = Int64(try #require(fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize))
+        let fileID = mode == "streaming" ? 991 : mode == "partial" ? 992 : 993
+        let transport = NativeMP4FixtureTransport(url: fileURL, size: size, fileID: fileID, mode: mode)
+        let media = TelegramMedia(chatID: 77, messageID: 88, fileID: fileID, name: "fixture.mp4",
+            caption: "", date: .now, size: size, duration: 4, mimeType: "video/mp4",
+            thumbnailFileID: nil, kind: .video, remoteURL: nil)
+        let server = try TelegramStreamServer(transport: transport, media: media,
+                                              localFile: mode == "downloaded" ? fileURL : nil)
+        defer { server.stop() }
+        _ = try await server.start(filename: media.name)
+        let playlist = try await server.publishFragmentedMP4()
+        if mode != "downloaded" { #expect(await transport.downloads > 0) }
+        let subtitle = SubtitleSource(label: "Test external", languageCode: "en", url: URL(fileURLWithPath: "/fixture.srt"))
+        let rendition = HLSSubtitleRendition(subtitle: subtitle, cues: [
+            SubtitleCue(startTime: 0.1, endTime: 3.9, text: "Native external caption")
+        ])
+        let injected = try await HLSSubtitleInjector.prepare(
+            source: PlaybackSource(url: playlist, headers: [:], subtitles: [], preferredPeakBitRate: nil),
+            renditions: [rendition], client: HTTPClient()
+        )
+        let subtitleServer = HLSSubtitleLoopbackServer()
+        let item = AVPlayerItem(url: try await subtitleServer.publish(injected))
+        let player = AVPlayer(playerItem: item)
+        let loadedGroup = try await item.asset.loadMediaSelectionGroup(for: .legible)
+        let group = try #require(loadedGroup)
+        let option = try #require(group.options.first { injected.displayNames.contains($0.displayName) })
+        item.select(option, in: group)
+        player.play()
+        for _ in 0..<100 {
+            if item.status == .failed || player.currentTime().seconds > 0.3 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(item.status == .readyToPlay, "AVPlayer error: \(String(describing: item.error))")
+        #expect(player.currentTime().seconds > 0.3)
+        #expect(item.currentMediaSelection.selectedMediaOption(in: group) == option)
+        item.select(nil, in: group)
+        #expect(item.currentMediaSelection.selectedMediaOption(in: group) == nil)
+        let sought = await withCheckedContinuation { continuation in
+            player.seek(to: CMTime(seconds: 2.5, preferredTimescale: 600),
+                        toleranceBefore: .zero, toleranceAfter: .zero) { continuation.resume(returning: $0) }
+        }
+        #expect(sought)
+        player.pause()
+    }
+
     @MainActor @Test func matroskaStreamsThroughTDLibRangeBridgeWithAudioAndSubtitles() async throws {
         await VLCSessionLifetime.waitUntilRetired()
         let url = try #require(Bundle(for: TelegramFixtureBundle.self).url(forResource: "TelegramPlayback", withExtension: "mkv"))
@@ -424,5 +474,38 @@ private actor SharedPartialDownloadTransport: TelegramTransport {
         case "deleteFile", "cancelDownloadFile": destructiveCalls.append(query.type); return .request("ok")
         default: return .request("ok")
         }
+    }
+}
+
+
+private actor NativeMP4FixtureTransport: TelegramTransport {
+    nonisolated let updates = AsyncStream<TelegramJSON> { $0.finish() }
+    let url: URL
+    let size: Int64
+    let fileID: Int64
+    var downloads = 0
+    var ranges: [Range<Int64>]
+
+    init(url: URL, size: Int64, fileID: Int, mode: String) {
+        self.fileID = Int64(fileID)
+        self.url = url
+        self.size = size
+        ranges = mode == "partial" ? [0..<128] : []
+    }
+
+    func request(_ query: TelegramJSON, timeout: TimeInterval) async throws -> TelegramJSON {
+        let offset = query["offset"].int64 ?? 0
+        if query.type == "downloadFile" {
+            downloads += 1
+            ranges.append(offset..<min(size, offset + 65_536))
+        }
+        if query.type == "getFileDownloadedPrefixSize" {
+            let end = ranges.filter { $0.contains(offset) }.map(\.upperBound).max() ?? offset
+            return .request("fileDownloadedPrefixSize", ["size": .integer(end - offset)])
+        }
+        return .request("file", ["id": .integer(fileID), "size": .integer(size), "local": .object([
+            "path": .string(url.path), "is_downloading_completed": .bool(false),
+            "is_downloading_active": .bool(false)
+        ])])
     }
 }

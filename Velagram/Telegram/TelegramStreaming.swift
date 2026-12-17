@@ -163,6 +163,8 @@ final class TelegramStreamServer: @unchecked Sendable {
     private let host: String
     private var baseURL: URL?
     private var resources: [String: (Data, String)] = [:]
+    private var fragments: [String: TelegramMP4Index] = [:]
+    private var fragmentedURL: URL?
     private let diagnostics: PlaybackDiagnostics?
     private let size: Int64
     private let mime: String
@@ -260,6 +262,20 @@ final class TelegramStreamServer: @unchecked Sendable {
             if request[0] != "HEAD" { try await send(resource.0, to: connection) }
             return
         }
+        let path = request[1] as NSString
+        let fragmentPrefix = path.deletingLastPathComponent + "/" + path.lastPathComponent.components(separatedBy: "_").first!
+        if let index = lock.withLock({ fragments[fragmentPrefix] }),
+           let number = Int((path.deletingPathExtension as NSString).lastPathComponent.components(separatedBy: "_").last ?? "") {
+            do {
+                let data = try await index.fragment(number) { [self] offset, count in try await readExactly(offset, count) }
+                let response = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
+                try await send(Data(response.utf8), to: connection)
+                if request[0] != "HEAD" { try await send(data, to: connection) }
+            } catch {
+                try await send(Data("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: connection)
+            }
+            return
+        }
         guard request[1].hasPrefix("/\(token)/stream.") else {
             try await send(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: connection); return
         }
@@ -295,6 +311,45 @@ final class TelegramStreamServer: @unchecked Sendable {
             })
         }
     }
+    private func readExactly(_ offset: Int64, _ count: Int) async throws -> Data {
+        var data = Data()
+        data.reserveCapacity(count)
+        while data.count < count {
+            try Task.checkCancellation()
+            let bytes = try await readBytes(offset + Int64(data.count), min(count - data.count, 262_144))
+            guard !bytes.isEmpty else { throw TelegramMP4Index.invalid }
+            data += bytes
+        }
+        return data
+    }
+
+    func publishFragmentedMP4() async throws -> URL {
+        if let existing = lock.withLock({ fragmentedURL }) { return existing }
+        let index = try await TelegramMP4Index.read(size: size) { [self] offset, count in
+            try await readExactly(offset, count)
+        }
+        let prefix = "mp4-" + UUID().uuidString
+        guard let initURL = addResource(name: prefix + "-init.mp4", data: index.initialization, mimeType: "video/mp4") else {
+            throw TelegramMP4Index.invalid
+        }
+        let durations = zip(index.boundaries.dropFirst(), index.boundaries).map { $0 - $1 }
+        let target = Int(ceil(durations.max() ?? 1))
+        var playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:\(target)\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"\(initURL.absoluteString)\"\n"
+        for (number, duration) in durations.enumerated() {
+            let url = initURL.deletingLastPathComponent().appendingPathComponent("\(prefix)_\(number).m4s")
+            playlist += "#EXTINF:\(String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), duration)),\n\(url.absoluteString)\n"
+        }
+        playlist += "#EXT-X-ENDLIST\n"
+        guard let url = addResource(name: prefix + ".m3u8", data: Data(playlist.utf8), mimeType: "application/vnd.apple.mpegurl") else {
+            throw TelegramMP4Index.invalid
+        }
+        lock.withLock {
+            fragments[initURL.deletingLastPathComponent().appendingPathComponent(prefix).path] = index
+            fragmentedURL = url
+        }
+        return url
+    }
+
     func addResource(name: String, data: Data, mimeType: String) -> URL? {
         lock.withLock {
             guard let baseURL, !name.contains("/"), !name.contains("..") else { return nil }
@@ -316,4 +371,283 @@ final class TelegramStreamServer: @unchecked Sendable {
         listener.cancel(); cacheLease.release()
     }
     deinit { stop() }
+}
+
+// The source remains a progressive file. Only the sample tables are read up
+// front. Each HTTP request assembles one fragment from its original byte spans.
+struct TelegramMP4Index: Sendable {
+    struct Box {
+        let type: String
+        let body: Data
+    }
+    struct Sample: Sendable {
+        let offset: Int64
+        let size: Int
+        let time: UInt64
+        let duration: UInt32
+        let composition: UInt32
+        let sync: Bool
+    }
+    struct Track: Sendable {
+        let id: UInt32
+        let scale: UInt32
+        let video: Bool
+        let samples: [Sample]
+    }
+
+    let initialization: Data
+    let tracks: [Track]
+    let boundaries: [Double]
+    static let invalid = URLError(.cannotDecodeContentData)
+
+    static func read(size: Int64, bytes: @Sendable (Int64, Int) async throws -> Data) async throws -> Self {
+        var offset: Int64 = 0
+        var fileType: Data?
+        var movie: Data?
+        while offset <= size - 8, fileType == nil || movie == nil {
+            try Task.checkCancellation()
+            let header = try await bytes(offset, Int(min(16, size - offset)))
+            let small = try number(header, 0)
+            let type = String(decoding: header.dropFirst(4).prefix(4), as: UTF8.self)
+            let headerSize = small == 1 ? 16 : 8
+            let length = small == 1 ? try wide(header, 8) : small == 0 ? UInt64(size - offset) : UInt64(small)
+            guard length >= headerSize, length <= UInt64(size - offset) else { throw invalid }
+            if type == "ftyp" || type == "moov" {
+                guard length <= 32 * 1024 * 1024 else { throw invalid }
+                let body = try await bytes(offset + Int64(headerSize), Int(length) - headerSize)
+                guard body.count == Int(length) - headerSize else { throw invalid }
+                if type == "ftyp" { fileType = box(type, body + Data("iso6".utf8)) } else { movie = body }
+            }
+            offset += Int64(length)
+        }
+        guard let fileType, let movie else { throw invalid }
+        var tracks: [Track] = []
+        var rebuilt = Data()
+        for child in try boxes(movie) {
+            switch child.type {
+            case "mvex": throw invalid
+            case "trak":
+                let (track, metadata) = try parseTrack(child.body, fileSize: size)
+                tracks.append(track)
+                rebuilt += box("trak", metadata)
+            case "mvhd": rebuilt += box(child.type, try clearingDuration(child.body, shortOffset: 16, longOffset: 24))
+            default: rebuilt += box(child.type, child.body)
+            }
+        }
+        guard let video = tracks.first(where: \.video), let last = video.samples.last,
+              video.samples.first?.sync == true else { throw invalid }
+        var boundaries: [Double] = [0]
+        for sample in video.samples where sample.sync {
+            let time = Double(sample.time) / Double(video.scale)
+            if time - boundaries[boundaries.count - 1] >= 4 { boundaries.append(time) }
+        }
+        boundaries.append(Double(last.time + UInt64(last.duration)) / Double(video.scale))
+        var defaults = Data()
+        for track in tracks {
+            defaults += box("trex", words([0, track.id, 1, 0, 0, 0]))
+        }
+        return Self(initialization: fileType + box("moov", rebuilt + box("mvex", defaults)),
+                    tracks: tracks, boundaries: boundaries)
+    }
+
+    private static func parseTrack(_ data: Data, fileSize: Int64) throws -> (Track, Data) {
+        let children = try boxes(data)
+        let tkhd = try required("tkhd", children)
+        let media = try boxes(required("mdia", children))
+        let mdhd = try required("mdhd", media)
+        let handler = try required("hdlr", media)
+        let kind = String(decoding: handler.dropFirst(8).prefix(4), as: UTF8.self)
+        guard ["vide", "soun", "sbtl", "text", "subt"].contains(kind) else { throw invalid }
+        let scale = try number(mdhd, mdhd.first == 1 ? 20 : 12)
+        let id = try number(tkhd, tkhd.first == 1 ? 20 : 12)
+        guard scale > 0, id > 0 else { throw invalid }
+        let minf = try boxes(required("minf", media))
+        let tables = try boxes(required("stbl", minf))
+        let description = try required("stsd", tables)
+        guard try number(description, 4) == 1 else { throw invalid }
+        let codec = String(decoding: description.dropFirst(12).prefix(4), as: UTF8.self)
+        guard ["avc1", "avc3", "hvc1", "hev1", "mp4a", "ac-3", "ec-3", "tx3g"].contains(codec) else { throw invalid }
+        let sizes = try required("stsz", tables)
+        let count = Int(try number(sizes, 8))
+        let fixedSize = try number(sizes, 4)
+        guard count > 0, count <= 2_000_000 else { throw invalid }
+        let durations = try expand(required("stts", tables), count: count)
+        let composition = try tables.first(where: { $0.type == "ctts" }).map { try expand($0.body, count: count) }
+        let sync = try tables.first(where: { $0.type == "stss" }).map { Set(try entries($0.body, stride: 4).map { try number($0, 0) }) }
+        let mapping = try entries(required("stsc", tables), stride: 12)
+        let wideOffsets = tables.first(where: { $0.type == "co64" })?.body
+        let offsets = try entries(wideOffsets ?? required("stco", tables), stride: wideOffsets == nil ? 4 : 8)
+        var samples: [Sample] = []
+        var time: UInt64 = 0
+        var map = 0
+        guard !mapping.isEmpty, try number(mapping[0], 0) == 1 else { throw invalid }
+        for (chunk, entry) in offsets.enumerated() {
+            while map + 1 < mapping.count, try number(mapping[map + 1], 0) <= chunk + 1 { map += 1 }
+            guard try number(mapping[map], 8) == 1 else { throw invalid }
+            let start = try wideOffsets == nil ? UInt64(number(entry, 0)) : wide(entry, 0)
+            guard start <= UInt64(fileSize) else { throw invalid }
+            var offset = Int64(start)
+            for _ in 0..<Int(try number(mapping[map], 4)) {
+                let index = samples.count
+                guard index < count else { throw invalid }
+                let size = Int(fixedSize == 0 ? try number(sizes, 12 + index * 4) : fixedSize)
+                guard size <= fileSize - offset else { throw invalid }
+                samples.append(Sample(offset: offset, size: size, time: time, duration: durations[index],
+                                      composition: composition?[index] ?? 0,
+                                      sync: sync?.contains(UInt32(index + 1)) ?? true))
+                offset += Int64(size)
+                time += UInt64(durations[index])
+            }
+        }
+        guard samples.count == count else { throw invalid }
+        let empty = box("stsd", description) + box("stts", words([0, 0])) + box("stsc", words([0, 0]))
+            + box("stsz", words([0, 0, 0])) + box("stco", words([0, 0]))
+        let newMinf = replace(minf, type: "stbl", body: empty)
+        let emptyMediaHeader = try clearingDuration(mdhd, shortOffset: 16, longOffset: 24)
+        let newMedia = media.reduce(into: Data()) { result, child in
+            let body = child.type == "minf" ? newMinf : child.type == "mdhd" ? emptyMediaHeader : child.body
+            result += box(child.type, body)
+        }
+        let emptyTrackHeader = try clearingDuration(tkhd, shortOffset: 20, longOffset: 28)
+        let newTrack = children.reduce(into: Data()) { result, child in
+            let body = child.type == "mdia" ? newMedia : child.type == "tkhd" ? emptyTrackHeader : child.body
+            result += box(child.type, body)
+        }
+        return (Track(id: id, scale: scale, video: kind == "vide", samples: samples), newTrack)
+    }
+
+    func fragment(_ index: Int, bytes: @Sendable (Int64, Int) async throws -> Data) async throws -> Data {
+        guard index >= 0, index < boundaries.count - 1 else { throw Self.invalid }
+        let begin = boundaries[index], end = boundaries[index + 1]
+        let groups = tracks.compactMap { track -> (Track, ArraySlice<Sample>)? in
+            let from = Self.lowerBound(track.samples, time: begin * Double(track.scale))
+            let to = index == boundaries.count - 2 ? track.samples.count :
+                Self.lowerBound(track.samples, time: end * Double(track.scale))
+            return from < to ? (track, track.samples[from..<to]) : nil
+        }
+        func header(offset: Int) -> Data {
+            var offset = offset
+            var body = Self.box("mfhd", Self.words([0, UInt32(index + 1)]))
+            for (track, samples) in groups {
+                let time = samples.first!.time
+                let tfhd = Self.box("tfhd", Self.words([0x020000, track.id]))
+                let tfdt = Self.box("tfdt", Self.words([0x01000000, UInt32(time >> 32), UInt32(truncatingIfNeeded: time)]))
+                var run = Self.words([0x01000F01, UInt32(samples.count), UInt32(offset)])
+                for sample in samples {
+                    run += Self.words([sample.duration, UInt32(sample.size), sample.sync ? 0x02000000 : 0x01010000, sample.composition])
+                    offset += sample.size
+                }
+                body += Self.box("traf", tfhd + tfdt + Self.box("trun", run))
+            }
+            return Self.box("moof", body)
+        }
+        let payloadSize = groups.reduce(0) { total, group in total + group.1.reduce(0) { $0 + $1.size } }
+        guard payloadSize < 64 * 1024 * 1024 else { throw Self.invalid }
+        let moof = header(offset: header(offset: 0).count + 8)
+        // Audio and video chunks are generally interleaved on disk. Read them
+        // in file order, then write each sample into its track's fragment run.
+        var outputOffset = 0
+        let reads = groups.flatMap { _, samples in
+            samples.map { sample in
+                defer { outputOffset += sample.size }
+                return (sample: sample, output: outputOffset)
+            }
+        }.sorted { $0.sample.offset < $1.sample.offset }
+        var payload = Data(count: payloadSize)
+        var cursor = 0
+        while cursor < reads.count {
+            try Task.checkCancellation()
+            let begin = cursor
+            let offset = reads[cursor].sample.offset
+            var end = offset + Int64(reads[cursor].sample.size)
+            cursor += 1
+            while cursor < reads.count {
+                let next = reads[cursor].sample
+                guard next.offset <= end + 4096, next.offset + Int64(next.size) - offset <= 262_144 else { break }
+                end = max(end, next.offset + Int64(next.size))
+                cursor += 1
+            }
+            let data = try await bytes(offset, Int(end - offset))
+            guard data.count == end - offset else { throw Self.invalid }
+            for read in reads[begin..<cursor] {
+                let source = Int(read.sample.offset - offset)
+                payload.replaceSubrange(read.output..<(read.output + read.sample.size),
+                                        with: data[source..<(source + read.sample.size)])
+            }
+        }
+        return moof + Self.box("mdat", payload)
+    }
+
+    private static func lowerBound(_ samples: [Sample], time: Double) -> Int {
+        var low = 0, high = samples.count
+        while low < high {
+            let middle = (low + high) / 2
+            if Double(samples[middle].time) < time - 0.0001 { low = middle + 1 } else { high = middle }
+        }
+        return low
+    }
+
+    private static func clearingDuration(_ data: Data, shortOffset: Int, longOffset: Int) throws -> Data {
+        let long = data.first == 1
+        let offset = long ? longOffset : shortOffset
+        let count = long ? 8 : 4
+        guard offset + count <= data.count else { throw invalid }
+        var result = data
+        result.resetBytes(in: offset..<(offset + count))
+        return result
+    }
+
+    private static func replace(_ boxes: [Box], type: String, body: Data) -> Data {
+        boxes.reduce(into: Data()) { $0 += box($1.type, $1.type == type ? body : $1.body) }
+    }
+    private static func required(_ name: String, _ boxes: [Box]) throws -> Data {
+        guard let value = boxes.first(where: { $0.type == name }) else { throw invalid }
+        return value.body
+    }
+    private static func entries(_ data: Data, stride: Int) throws -> [Data] {
+        let count = Int(try number(data, 4))
+        guard count <= (data.count - 8) / stride else { throw invalid }
+        return (0..<count).map { data.subdata(in: (8 + $0 * stride)..<(8 + ($0 + 1) * stride)) }
+    }
+    private static func expand(_ data: Data, count: Int) throws -> [UInt32] {
+        var result: [UInt32] = []
+        result.reserveCapacity(count)
+        for entry in try entries(data, stride: 8) {
+            let repetitions = Int(try number(entry, 0))
+            guard repetitions <= count - result.count else { throw invalid }
+            result.append(contentsOf: repeatElement(try number(entry, 4), count: repetitions))
+        }
+        guard result.count == count else { throw invalid }
+        return result
+    }
+    private static func boxes(_ data: Data) throws -> [Box] {
+        var result: [Box] = []
+        var cursor = 0
+        while cursor < data.count {
+            let length = Int(try number(data, cursor))
+            guard length >= 8, length <= data.count - cursor else { throw invalid }
+            let type = String(decoding: data[(cursor + 4)..<(cursor + 8)], as: UTF8.self)
+            result.append(Box(type: type, body: data.subdata(in: (cursor + 8)..<(cursor + length))))
+            cursor += length
+        }
+        return result
+    }
+    private static func number(_ data: Data, _ offset: Int) throws -> UInt32 {
+        guard offset >= 0, offset <= data.count - 4 else { throw invalid }
+        return data[offset..<(offset + 4)].reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+    private static func wide(_ data: Data, _ offset: Int) throws -> UInt64 {
+        (UInt64(try number(data, offset)) << 32) | UInt64(try number(data, offset + 4))
+    }
+    private static func words(_ values: [UInt32]) -> Data {
+        var result = Data()
+        for value in values {
+            var big = value.bigEndian
+            withUnsafeBytes(of: &big) { result.append(contentsOf: $0) }
+        }
+        return result
+    }
+    private static func box(_ type: String, _ body: Data) -> Data {
+        words([UInt32(body.count + 8)]) + Data(type.utf8) + body
+    }
 }

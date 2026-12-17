@@ -32,7 +32,8 @@ struct TelegramPlaybackSettings: View {
                             VStack(alignment: .leading) { Text(source.label).font(.subheadline); Text([source.providerName, source.languageCode].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
                         }.disabled(loadingID != nil)
                     }
-                    if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    if session.isPreparingNativeSubtitle { ProgressView("Preparing subtitles…") }
+                    if let message = session.nativeSubtitleError ?? message { Text(message).font(.caption).foregroundStyle(.secondary) }
                     Text("Caption appearance follows Settings → Accessibility → Subtitles & Captioning. Image-based subtitle tracks keep their original artwork.").font(.caption).foregroundStyle(.secondary)
                     if !session.useNative || session.hasExternalSubtitles {
                         LabeledContent("Subtitle delay", value: String(format: "%+.2f s", session.subtitleDelay))
@@ -131,7 +132,8 @@ struct TelegramPlaybackSettings: View {
             let response = try await SubtitleResourceRetry.load(request: request, client: HTTPClient())
             let cues = try SubtitleParser.cues(from: response.data, languageCode: source.languageCode)
             session.setExternalSubtitles(SubtitleDirectionFormatter.normalizedCues(cues, languageCode: source.languageCode), name: source.label, source: source)
-            message = "Subtitles ready"; dismiss()
+            message = nil
+            if !session.isPreparingNativeSubtitle { dismiss() }
         } catch { message = "These subtitles could not be loaded. Try another release or open a subtitle file." }
     }
 }
